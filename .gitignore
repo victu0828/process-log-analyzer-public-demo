@@ -1,0 +1,28 @@
+# 真實的 process log 不要 commit / never commit real process logs
+*.log
+*.log.gz
+*.gz
+# 例外: repo 附的虛構範例 log / exception: the bundled synthetic sample
+!examples/sample_process.log
+
+# 分析輸出 / analysis outputs
+log_analysis/
+out*/
+*_charts/
+report*.html
+report*.pdf
+report*.md
+!README*.md
+*_summary.json
+analysis.xlsx
+compare.xlsx
+events.csv
+
+# GUI 個人設定 / GUI user settings
+.process_log_analyzer.json
+
+# Python
+__pycache__/
+*.py[cod]
+.venv/
+venv/

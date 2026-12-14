@@ -1,0 +1,5 @@
+pandas>=1.1
+matplotlib>=3.3
+openpyxl>=3.0
+# 選用 / optional: 依可用記憶體自動調整事件上限 (auto-lower the event cap based on free memory)
+# psutil>=5.8
