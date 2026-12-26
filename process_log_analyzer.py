@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
 """
-Process Log Analyzer  v0.2.4
+Process Log Analyzer  v0.3.0
 機台 process log 的解析、統計與比對工具 (CLI + GUI)。
 
 使用前請確認輸入是正確格式的 process log，每行為 Tab 分隔:
@@ -26,6 +26,7 @@ Process Log Analyzer  v0.2.4
     python process_log_analyzer.py                         開 GUI
     python process_log_analyzer.py analyze A.log -o 輸出     單一分析
     python process_log_analyzer.py compare A.log B.log -o 輸出   比對兩份
+    python process_log_analyzer.py trend logs/ -o 輸出       多份 log 排成趨勢
     python process_log_analyzer.py A.log                   (舊寫法, 等同 analyze)
     python process_log_analyzer.py analyze -h              看所有選項
 
@@ -46,6 +47,7 @@ Process Log Analyzer  v0.2.4
 本專案有使用 AI 輔助開發。
 
 版本紀錄 (詳細見 CHANGELOG.md):
+  0.3.0  多份 log 趨勢 (trend)、自訂規則檔 (--rules)、晶圓座標圖；修正中斷誤算、報告被開啟時失敗等問題
   0.2.4  第一個公開版本；時間組成分類只用通用關鍵字
   0.2.3  Die 流程與握手 listener 自動偵測；比對輸出欄位改為英文；說明與範例改用虛構資料；
          附合成範例 log 與自動化測試；命令列說明補齊
@@ -56,7 +58,7 @@ Process Log Analyzer  v0.2.4
 """
 from __future__ import annotations
 
-__version__ = '0.2.4'
+__version__ = '0.3.0'
 
 import argparse
 import base64
@@ -85,6 +87,18 @@ SESSION_GAP_S = 1800         # 全部流程都沒寫 log 超過 30 分鐘 = 機�
 
 
 @dataclass
+class Rules:
+    """使用者自訂規則 (--rules)。沒給規則檔時就是這裡的預設值，等於內建行為。"""
+    path: str = ''
+    categories: List[tuple] = field(default_factory=list)      # (類別名, 步驟名 regex 或 None, 訊息 regex 或 None)
+    alerts: List[tuple] = field(default_factory=list)          # (警示名, 訊息 regex)
+    normal_failed: List[str] = field(default_factory=list)     # 視為正常的 FAILED 關鍵字 (小寫)
+    slow_die_ratio: float = 1.3           # 週期超過中位數幾倍算慢的 die
+    outlier_factor: float = 5.0           # 單一步驟比其他次中位數慢幾倍算異常
+    outlier_min_s: float = 10.0           # 單一步驟至少幾秒才檢查
+
+
+@dataclass
 class Options:
     collapse: bool = True                 # 壓縮連續重複的輪詢行
     since: Optional[str] = None           # 'HH:MM[:SS]' 或 'YYYY-MM-DD HH:MM[:SS]' 或 'M/D/YYYY HH:MM[:SS]'
@@ -100,6 +114,7 @@ class Options:
     top: int = 30
     excel_max_rows: int = 200_000
     formats: List[str] = field(default_factory=lambda: ['html', 'xlsx'])   # html,pdf,xlsx,md,json,png
+    rules: Rules = field(default_factory=Rules)
 
 
 class Cancelled(Exception):
@@ -111,6 +126,81 @@ ProgressFn = Callable[[float, str], None]   # (0~1, 訊息)
 
 def _noop(_p, _m):
     pass
+
+
+RESERVED_CATEGORIES = ('die_no', 'run', 'first_in_run', 'xy', 'start', 'end', 'cycle_s', 'bin', 'note')
+
+
+def load_rules(path: Optional[str]) -> Rules:
+    """讀 JSON 規則檔。內容有錯就丟 ValueError，並指出是哪一條，不會默默忽略。"""
+    if not path or not path.strip():
+        return Rules()
+    import json
+    path = path.strip()
+    where = f'規則檔 {os.path.basename(path)}'
+    try:
+        with open(path, encoding='utf-8-sig') as f:
+            d = json.load(f)
+    except FileNotFoundError:
+        raise ValueError(f'找不到規則檔: {path}')
+    except UnicodeDecodeError:
+        raise ValueError(f'{where} 不是 UTF-8 編碼')
+    except json.JSONDecodeError as e:
+        raise ValueError(f'{where} 不是正確的 JSON (第 {e.lineno} 行: {e.msg})')
+
+    def check_keys(obj, allowed, name):
+        if not isinstance(obj, dict):
+            raise ValueError(f'{where}: {name} 應該是 {{...}} 物件')
+        bad = [k for k in obj if k not in allowed and not k.startswith('_')]     # _ 開頭當註解
+        if bad:
+            raise ValueError(f'{where}: {name} 有不認得的欄位 {", ".join(bad)} (可用: {", ".join(allowed)})')
+
+    def items(key):
+        v = d.get(key, [])
+        if not isinstance(v, list):
+            raise ValueError(f'{where}: {key} 應該是 [...] 清單')
+        return [(f'{key} 第 {i} 條', x) for i, x in enumerate(v, 1)]
+
+    def text(obj, key, name):
+        v = obj.get(key)
+        if not isinstance(v, str) or not v.strip():
+            raise ValueError(f'{where}: {name} 缺少 {key} (要填文字)')
+        return v
+
+    def regex(obj, key, name):
+        try:
+            return re.compile(text(obj, key, name), re.IGNORECASE)
+        except re.error as e:
+            raise ValueError(f'{where}: {name} 的 {key} 不是正確的正規表示式 ({e})')
+
+    check_keys(d, ('categories', 'alerts', 'normal_failed', 'thresholds'), '最外層')
+    R = Rules(path=path)
+    for name, x in items('categories'):
+        check_keys(x, ('name', 'step', 'msg'), name)
+        cat = text(x, 'name', name).strip()
+        if cat in RESERVED_CATEGORIES:
+            raise ValueError(f'{where}: {name} 的名稱「{cat}」是保留字，請換一個')
+        if 'step' not in x and 'msg' not in x:
+            raise ValueError(f'{where}: {name} 至少要有 step 或 msg')
+        R.categories.append((cat, regex(x, 'step', name) if 'step' in x else None,
+                             regex(x, 'msg', name) if 'msg' in x else None))
+    for name, x in items('alerts'):
+        check_keys(x, ('name', 'pattern'), name)
+        R.alerts.append((text(x, 'name', name).strip(), regex(x, 'pattern', name)))
+    for name, x in items('normal_failed'):
+        if not isinstance(x, str) or not x.strip():
+            raise ValueError(f'{where}: {name} 要填文字')
+        R.normal_failed.append(x.lower())
+    th = d.get('thresholds', {})
+    lowest = {'slow_die_ratio': 1.0, 'outlier_factor': 1.0, 'outlier_min_s': 0.0}
+    check_keys(th, tuple(lowest), 'thresholds')
+    for k, lo in lowest.items():
+        if k in th:
+            v = th[k]
+            if isinstance(v, bool) or not isinstance(v, (int, float)) or not lo < v < float('inf'):
+                raise ValueError(f'{where}: thresholds 的 {k} 要填大於 {lo:g} 的數字')
+            setattr(R, k, float(v))
+    return R
 
 
 # ============================================================================
@@ -258,7 +348,7 @@ def safe_event_cap(requested: int) -> int:
         import psutil
         avail = psutil.virtual_memory().available
         cap = int(avail * 0.5 / BYTES_PER_EVENT)
-        return max(100_000, min(requested, cap))
+        return min(requested, max(100_000, cap))     # 只會下修，不會比使用者設的還大
     except Exception:
         return requested
 
@@ -310,6 +400,8 @@ def _parse_log(path, opt, progress, cancel, enc, dmy, ambiguous):
                 n -= 1
                 break
             line = raw.decode(enc, 'replace').rstrip('\r\n')
+            if n == 1:
+                line = line.lstrip('\ufeff')      # UTF-8 BOM，不去掉的話第一行會被當成格式不符
             if not line:
                 continue
             if len(line) > MAX_LINE_LEN:
@@ -388,7 +480,8 @@ def _parse_log(path, opt, progress, cancel, enc, dmy, ambiguous):
             # ---- 連續重複輪詢 -> 壓成一筆 ----
             li = last_idx.get(proc)
             if (opt.collapse and li is not None and C_sid[li] == sid and C_res[li] == res
-                    and C_step[li] == step and step != 'Start' and step != 'End'):
+                    and C_step[li] == step and step != 'Start' and step != 'End'
+                    and (not info.breaks or C_t[li] >= info.breaks[-1])):   # 不跨機台中斷合併
                 C_t[li] = t
                 C_rep[li] += 1
                 C_msg[li] = msg[:MSG_MAX]
@@ -669,7 +762,10 @@ def saved_values(df):
     return s.drop(columns=['msg']).dropna(subset=['var'])
 
 
-def categorize(step: str, msg: str, listener: Optional[str] = None) -> str:
+def categorize(step: str, msg: str, listener: Optional[str] = None, custom=()) -> str:
+    for name, step_rx, msg_rx in custom:       # 自訂規則優先；step 與 msg 都有寫時兩個都要符合
+        if (step_rx is None or step_rx.search(step)) and (msg_rx is None or msg_rx.search(msg)):
+            return name
     s = step.lower()
     if listener and s == f'check process state: {listener.lower()}':
         return 'Prober/Tester 回覆等待'
@@ -692,10 +788,10 @@ def categorize(step: str, msg: str, listener: Optional[str] = None) -> str:
     return '其他 (邏輯/字串/計時)'
 
 
-DIE_META = ('die_no', 'run', 'first_in_run', 'xy', 'start', 'end', 'cycle_s', 'bin', 'note')
+DIE_META = RESERVED_CATEGORIES
 
 
-def die_cycles(df, proc: Optional[str], listener: Optional[str] = None):
+def die_cycles(df, proc: Optional[str], listener: Optional[str] = None, custom=()):
     """以 die 流程送出 "BIN ..." 當作一顆 die 結束；每次 die 流程重新開始 (換片/重開) 就重新起算。"""
     if not proc:
         return pd.DataFrame(), pd.DataFrame(), pd.DataFrame()
@@ -706,7 +802,7 @@ def die_cycles(df, proc: Optional[str], listener: Optional[str] = None):
     is_bin = answer.str.startswith('BIN').to_numpy()
     if not is_bin.any():
         return pd.DataFrame(), pd.DataFrame(), pd.DataFrame()
-    cat = pd.Series([categorize(a, b, listener) for a, b in zip(d['step'].astype(str), d['msg'])])
+    cat = pd.Series([categorize(a, b, listener, custom) for a, b in zip(d['step'].astype(str), d['msg'])])
     ts, dt, run = d['ts'], d['dt'], d['run_no'].to_numpy()
     steps = d['step'].astype(str)
     cycles, phases, contrib = [], [], []
@@ -749,6 +845,22 @@ def die_cycles(df, proc: Optional[str], listener: Optional[str] = None):
     return pd.DataFrame(cycles), pd.DataFrame(phases), per_die
 
 
+def die_map(cyc) -> pd.DataFrame:
+    """每個 XY 座標的週期 (穩定狀態的 die)。同一座標量多次或多片 wafer 時取中位數。"""
+    cols = ['x', 'y', 'dies', 'cycle_median_s', 'cycle_max_s', 'vs_median_pct']
+    if cyc.empty:
+        return pd.DataFrame(columns=cols)
+    f = _steady(cyc)
+    xy = f['xy'].astype(str).str.extract(r'^\s*(-?\d+)[\s,]+(-?\d+)')
+    d = pd.DataFrame({'x': pd.to_numeric(xy[0]), 'y': pd.to_numeric(xy[1]), 'cycle_s': f['cycle_s']}).dropna()
+    if d.empty:
+        return pd.DataFrame(columns=cols)
+    g = d.astype({'x': 'int64', 'y': 'int64'}).groupby(['x', 'y'])['cycle_s']
+    m = g.agg(dies='count', cycle_median_s='median', cycle_max_s='max').reset_index()
+    m['vs_median_pct'] = (m['cycle_median_s'] / f['cycle_s'].median() - 1) * 100
+    return m[cols].round(2)
+
+
 def die_phase_stats(ph):
     if ph.empty:
         return ph
@@ -767,21 +879,26 @@ def profile_scans(df, proc: Optional[str]):
                          'dt': d['dt'].round(3)})
 
 
+def _median_without(sorted_vals, k: int) -> float:
+    """已排序的數列拿掉第 k 個之後的中位數 (leave-one-out)，不用重新排序。"""
+    m = len(sorted_vals) - 1
+    hi = m // 2
+    pick = [hi] if m % 2 else [hi - 1, hi]
+    return float(sum(sorted_vals[j if j < k else j + 1] for j in pick) / len(pick))
+
+
 def outlier_steps(df, factor=5.0, min_s=10.0):
     """同 (流程, 步驟) 這次比「其他次」中位數慢 factor 倍以上。輪詢區塊不算。"""
+    import numpy as np
     d = df[df['dt'].notna() & (df['repeats'] < 3)]
     d = d[~s_str(d, 'step').str.startswith('Check Process State')]
-    cand = d.groupby(['process', 'step'], observed=True)['dt'].agg(['max', 'count'])
-    cand = cand[(cand['max'] >= min_s) & (cand['count'] >= 2)]
     rows = []
-    for (p, st) in cand.index:
-        g = d[(d['process'] == p) & (d['step'] == st)]
-        vals = g['dt'].to_numpy()
-        for i, r in enumerate(g.itertuples()):
-            if r.dt < min_s:
-                continue
-            others = pd.Series(list(vals[:i]) + list(vals[i + 1:]))
-            med = others.median()
+    for (p, st), g in d.groupby(['process', 'step'], observed=True):
+        if len(g) < 2 or g['dt'].max() < min_s:
+            continue
+        vals = np.sort(g['dt'].to_numpy())
+        for r in g[g['dt'] >= min_s].itertuples():
+            med = _median_without(vals, int(np.searchsorted(vals, r.dt)))
             if r.dt >= factor * max(med, 0.5):
                 rows.append({'ts': r.ts, 'process': str(p), 'step_id': r.step_id, 'step': str(st),
                              'dt': round(r.dt, 3), 'others_median_s': round(med, 3), 'n': len(g),
@@ -800,10 +917,10 @@ ALERT_PATTERNS = [
 ]
 
 
-def alerts(df):
+def alerts(df, custom=()):
     out = []
-    for name, pat in ALERT_PATTERNS:
-        h = df[df['msg'].str.contains(pat, regex=True)]
+    for name, pat in [(n, re.compile(p)) for n, p in ALERT_PATTERNS] + list(custom):
+        h = df[[bool(pat.search(m)) for m in df['msg']]]
         for r in h.itertuples():
             out.append({'alert': name, 'ts': r.ts, 'process': str(r.process), 'step': str(r.step),
                         'repeats': r.repeats, 'msg': r.msg[:200], 'line': r.line})
@@ -818,13 +935,14 @@ POLL_HINTS = ('Running Not Finished', 'No unprocessed Commands', 'Compare', 'Log
               'Manipulate Strings', 'Command = ', 'Check Timer')
 
 
-def failure_table(df):
+def failure_table(df, normal=()):
     f = df[df['result'] == 'FAILED'][['process', 'step', 'msg', 'repeats']].copy()
     if f.empty:
         return pd.DataFrame(columns=['type', 'process', 'step', 'msg_pattern', 'count'])
     f['process'] = f['process'].astype(str)
     f['step'] = f['step'].astype(str)
-    f['type'] = ['輪詢/條件判斷 (通常正常)' if any(h in s or h in m for h in POLL_HINTS) else '需檢查'
+    f['type'] = ['輪詢/條件判斷 (通常正常)' if (any(h in s or h in m for h in POLL_HINTS)
+                                      or any(h in s.lower() or h in m.lower() for h in normal)) else '需檢查'
                  for s, m in zip(f['step'], f['msg'])]
     f['msg_pattern'] = f['msg'].str.replace(r'-?\d+(\.\d+)?', 'N', regex=True).str[:120]
     return (f.groupby(['type', 'process', 'step', 'msg_pattern'])['repeats'].sum().rename('count')
@@ -885,20 +1003,22 @@ def analyze(path: str, opt: Options, label: str = '', progress: ProgressFn = _no
     saved = saved_values(df)
     kpi = saved[saved['var'].str.contains('Seconds', na=False)]
     step(0.80, 'Die 週期…')
-    cyc, ph, per_die = die_cycles(df, die_p, lis)
+    rules = opt.rules
+    cyc, ph, per_die = die_cycles(df, die_p, lis, rules.categories)
     ph_stat = die_phase_stats(ph)
     scans = profile_scans(df, die_p)
     step(0.86, '異常 / 警示 / FAILED 分類…')
-    outl = outlier_steps(df)
-    alrt = alerts(df)
-    fails = failure_table(df)
+    outl = outlier_steps(df, rules.outlier_factor, rules.outlier_min_s)
+    alrt = alerts(df, rules.alerts)
+    fails = failure_table(df, rules.normal_failed)
     gaps = global_gaps(df)
 
     tables = {
         '流程摘要': psum, '流程執行段': runs, '步驟耗時統計': sstat, '最慢單一步驟': slowest_events(df),
         '輪詢等待區塊': polls, 'subprocess等待': cstat, 'subprocess明細': cc,
         'Prober握手統計': hs_stat, 'Prober握手明細': hs, '收到的指令': cmds,
-        'Die週期': cyc, 'Die長步驟統計': ph_stat, 'Die內步驟平均': per_die, 'ProfileScan結果': scans,
+        'Die週期': cyc, 'Die長步驟統計': ph_stat, 'Die內步驟平均': per_die,
+        'Die座標週期': die_map(cyc), 'ProfileScan結果': scans,
         '異常慢步驟': outl, '警示': alrt, '機台計時KPI': kpi, 'SaveData全部': saved,
         'FAILED分類': fails, '全域空檔': gaps,
     }
@@ -959,6 +1079,9 @@ def build_summary(df, info, opt, T, die_p=None, lis=None):
              + (' (自動偵測)' if auto_d and die_p else '')
              + '；握手 listener: ' + (f'{lis}' if lis else '找不到')
              + (' (自動偵測)' if auto_l and lis else ''))
+    if opt.rules.path:
+        S.append(f'使用自訂規則檔: {os.path.basename(opt.rules.path)} (分類 {len(opt.rules.categories)} 條、'
+                 f'警示 {len(opt.rules.alerts)} 條、正常 FAILED {len(opt.rules.normal_failed)} 條)')
     cyc = T['Die週期']
     if not cyc.empty:
         full = _steady(cyc)
@@ -980,9 +1103,9 @@ def build_summary(df, info, opt, T, die_p=None, lis=None):
             M[f'每顆 die: {k}_s'] = v
         share = (full[cats].sum() / full['cycle_s'].sum() * 100).sort_values(ascending=False)
         S.append('每顆 die 時間組成: ' + '、'.join(f'{k} {v:.0f}%' for k, v in share.head(5).items()))
-        slow = full[full['cycle_s'] > full['cycle_s'].median() * 1.3]
+        slow = full[full['cycle_s'] > full['cycle_s'].median() * opt.rules.slow_die_ratio]
         if len(slow) > 5:
-            S.append(f'異常慢的 die 共 {len(slow)} 顆 (> 中位數 1.3 倍)，最慢 5 顆如下，完整見 Die週期 表')
+            S.append(f'異常慢的 die 共 {len(slow)} 顆 (> 中位數 {opt.rules.slow_die_ratio:g} 倍)，最慢 5 顆如下，完整見 Die週期 表')
         for r in slow.nlargest(5, 'cycle_s').itertuples():
             S.append(f'異常慢的 die #{r.die_no} (XY {r.xy}): {r.cycle_s:.0f} s，原因: {r.note or "見 Die週期 表"}')
     hs = T['Prober握手統計']
@@ -1158,7 +1281,7 @@ def compare_summary(A: Result, B: Result, C) -> List[str]:
     ob = sm[sm['status'] == '只有 B']
     if len(oa) or len(ob):
         S.append(f'同一個流程裡，步驟只出現在 A: {len(oa)} 個，只出現在 B: {len(ob)} 個 '
-                 f'(recipe 或流程分支不同，見「步驟比對」表的 狀態 欄)')
+                 f'(recipe 或流程分支不同，見「步驟比對」表的 status 欄)')
     pa = sm.loc[sm['status'].str.contains('B 沒跑'), 'process'].unique()
     pb = sm.loc[sm['status'].str.contains('A 沒跑'), 'process'].unique()
     if len(pa):
@@ -1172,10 +1295,189 @@ def compare_summary(A: Result, B: Result, C) -> List[str]:
 
 
 # ============================================================================
+# 4b. 趨勢: 多份 log 依時間排列
+# ============================================================================
+CAT_PREFIX = '每顆 die: '
+LOG_EXTS = ('.log', '.txt', '.gz')
+
+
+@dataclass
+class TrendItem:
+    """趨勢裡的一份 log。只留指標，不留事件，所以一次看很多份也不會吃光記憶體。"""
+    label: str
+    path: str
+    start: Optional[pd.Timestamp]
+    end: Optional[pd.Timestamp]
+    metrics: Dict[str, float]
+    die_steps: Dict[str, float]           # 步驟 -> 每顆 die 平均秒數
+    truncated: str = ''
+
+
+def expand_logs(paths) -> List[str]:
+    """展開資料夾 (只看第一層的 .log/.txt/.gz) 與萬用字元 (Windows 命令列不會自己展開)，並去掉重複。"""
+    import glob
+    out = []
+    for p in paths:
+        if os.path.isdir(p):
+            found = [os.path.join(p, f) for f in sorted(os.listdir(p)) if f.lower().endswith(LOG_EXTS)]
+        elif os.path.isfile(p):
+            found = [p]
+        else:
+            found = sorted(x for x in glob.glob(p, recursive=True) if os.path.isfile(x))
+        if not found:
+            raise FileNotFoundError(f'找不到 log: {p}')
+        out += found
+    seen, uniq = set(), []
+    for p in out:
+        k = os.path.normcase(os.path.abspath(p))
+        if k not in seen:
+            seen.add(k)
+            uniq.append(p)
+    return uniq
+
+
+def _trend_from_json(path: str) -> TrendItem:
+    """讀以前 analyze 輸出的 report_summary.json，不用重新解析原始 log。"""
+    import json
+    with open(path, encoding='utf-8-sig') as f:
+        try:
+            d = json.load(f)
+        except json.JSONDecodeError:
+            raise ValueError('不是正確的 JSON')
+    if not isinstance(d, dict) or d.get('type') != 'single' or not isinstance(d.get('metrics'), dict):
+        raise ValueError('不是 analyze 產生的 report_summary.json')
+    tr = d.get('time_range') or {}
+    return TrendItem(d.get('label') or os.path.basename(path), path,
+                     pd.Timestamp(tr['start']) if tr.get('start') else None,
+                     pd.Timestamp(tr['end']) if tr.get('end') else None,
+                     {k: v for k, v in d['metrics'].items() if isinstance(v, (int, float))},
+                     {x['step']: x['per_die_mean_s'] for x in d.get('die_steps') or []},
+                     (d.get('file') or {}).get('truncated') or '')
+
+
+def _trend_from_result(R: Result) -> TrendItem:
+    pdm = R.tables['Die內步驟平均']
+    return TrendItem(R.label, R.info.path, R.df['ts_first'].min(), R.df['ts'].max(), R.metrics,
+                     dict(zip(pdm['step'], pdm['per_die_mean_s'])), R.info.truncated)
+
+
+def _unique_labels(items: List[TrendItem]):
+    """檔名相同時加上資料夾名稱，還是相同就加編號，圖表與表格才分得出來。"""
+    def dups():
+        names = [x.label for x in items]
+        return [x for x in items if names.count(x.label) > 1]
+    for x in dups():
+        x.label = f'{os.path.basename(os.path.dirname(os.path.abspath(x.path)))}/{x.label}'
+    count: Dict[str, int] = {}
+    for x in dups():
+        count[x.label] = count.get(x.label, 0) + 1
+        x.label += f' #{count[x.label]}'
+
+
+def _others_median(vals: List[Optional[float]], i: int) -> Optional[float]:
+    s = pd.Series([v for j, v in enumerate(vals) if j != i and v is not None], dtype=float).dropna()
+    return float(s.median()) if len(s) else None
+
+
+def _steady_drift(vals: List[float]):
+    """持續變慢或變快: 回傳 (從第一份到最後一份的變化量, 一致程度 -1~1)。
+    用兩兩斜率的中位數 (Theil-Sen)，單一份特別慢不會影響結果。"""
+    n = len(vals)
+    sl = [float(vals[j] - vals[i]) / (j - i) for i in range(n) for j in range(i + 1, n)]
+    tau = sum((x > 0) - (x < 0) for x in sl) / len(sl)
+    return float(pd.Series(sl).median()) * (n - 1), tau
+
+
+def build_trend(items: List[TrendItem], threshold: float = 10.0):
+    """回傳 (表格 dict, 摘要)。threshold = 週期和其他份的中位數差幾 % 要標記。"""
+    items.sort(key=lambda x: (x.start is None, x.start or pd.Timestamp(0), x.label))
+    _unique_labels(items)
+    labels = [x.label for x in items]
+    med = [x.metrics.get('Die 週期 中位數_s') for x in items]
+    n_die = sum(v is not None for v in med)
+    rows, notes = [], []
+    for i, x in enumerate(items):
+        M, m = x.metrics, med[i]
+        base = _others_median(med, i) if m is not None else None
+        pct = (m / base - 1) * 100 if base else None
+        flag = cause = ''
+        if pct is not None and n_die >= 3 and abs(pct) >= threshold:      # 只有兩份時分不出是誰不正常
+            flag = '偏慢' if pct > 0 else '偏快'
+            # 原因: 每顆 die 的步驟 (舊版 JSON 沒有步驟時改看類別) 和其他份中位數差最多的
+            get = [y.die_steps or {k[len(CAT_PREFIX):-2]: v for k, v in y.metrics.items()
+                                   if k.startswith(CAT_PREFIX)} for y in items]
+            if x.die_steps:
+                get = [y.die_steps if y.die_steps else None for y in items]
+            diffs = {}
+            for k in {k for g in get if g for k in g}:
+                b = _others_median([None if g is None else g.get(k, 0.0) for g in get], i)
+                if b is not None:
+                    diffs[k] = get[i].get(k, 0.0) - b
+            if diffs:
+                k = (max if pct > 0 else min)(sorted(diffs), key=lambda z: diffs[z])
+                cause = f'{k} {diffs[k]:+.1f} s/die'
+            notes.append(f'{flag}: {x.label}，Die 週期中位數 {m:.1f} s，比其他份的中位數 {base:.1f} s '
+                         f'{"多" if pct > 0 else "少"} {abs(pct):.1f}%' + (f'，差最多的是 {cause}' if cause else ''))
+        rows.append({'order': i + 1, 'label': x.label, 'start': x.start, 'dies': M.get('Die 數'),
+                     'cycle_median_s': m, 'cycle_p90_s': M.get('Die 週期 P90_s'), 'others_median_s': base,
+                     'diff_pct': pct, 'flag': flag, 'main_cause': cause, 'active_min': M.get('有效時間_min'),
+                     'alerts': M.get('警示數'), 'slow_steps': M.get('異常慢步驟數'),
+                     'failed_to_check': M.get('FAILED 需檢查'), 'path': x.path})
+    t = pd.DataFrame(rows)
+    num = list(t.select_dtypes('number').columns)
+    t[num] = t[num].round(2)
+    T = {'趨勢總表': t}
+
+    cats = list(dict.fromkeys(k for x in items for k in x.metrics if k.startswith(CAT_PREFIX)))
+    T['Die組成趨勢'] = pd.DataFrame(
+        [{'label': x.label, **{k[len(CAT_PREFIX):-2]: x.metrics.get(k, 0.0) for k in cats}}
+         for x, m in zip(items, med) if m is not None]).round(2) if cats else pd.DataFrame()
+
+    have = [x for x in items if x.die_steps]
+    st = pd.DataFrame({x.label: pd.Series(x.die_steps, dtype=float) for x in have}).fillna(0.0)
+    if len(have) >= 2:
+        st.insert(0, 'range_s', st.max(axis=1) - st.min(axis=1))      # 各份之間差最多幾秒
+        st = st.sort_values('range_s', ascending=False).rename_axis('step').reset_index().round(3)
+        T['Die步驟趨勢'] = st
+    else:
+        T['Die步驟趨勢'] = pd.DataFrame()
+
+    keys = list(dict.fromkeys(k for x in items for k in x.metrics))
+    T['指標趨勢'] = pd.DataFrame([{'metric': k, **{x.label: x.metrics.get(k) for x in items}} for k in keys]).round(3)
+
+    S = [f'共 {len(items)} 份 log，依開始時間排列: {labels[0]} ~ {labels[-1]}']
+    good = [v for v in med if v is not None]
+    if good:
+        S.append(f'Die 週期中位數: 最短 {min(good):.1f} s ({labels[med.index(min(good))]})，'
+                 f'最長 {max(good):.1f} s ({labels[med.index(max(good))]})，整體中位 {pd.Series(good).median():.1f} s')
+    if n_die < len(items):
+        S.append(f'{len(items) - n_die} 份沒有 Die 週期 (找不到 BIN 回覆)，不列入週期比較')
+    if len(good) >= 5:
+        d, tau = _steady_drift(good)
+        p = d / pd.Series(good).median() * 100
+        if abs(tau) >= 0.6 and abs(p) >= threshold / 2:
+            S.append(f'⚠ Die 週期持續{"變慢" if d > 0 else "變快"}: 從第一份到最後一份約 {d:+.1f} s ({p:+.1f}%)')
+    if n_die >= 3:
+        S += [f'⚠ {x}' for x in notes] or [f'沒有任何一份的 Die 週期和其他份差超過 {threshold:g}%']
+    elif good:
+        S.append('有 Die 週期的 log 不到 3 份，無法判斷哪一份不正常，只列數字')
+    S += [f'⚠ {x.label} 的資料被截斷: {x.truncated}' for x in items if x.truncated]
+    return T, S
+
+
+# ============================================================================
 # 5. 圖表與報告
 # ============================================================================
 PALETTE = ['#2a6f97', '#e07a5f', '#81b29a', '#f2cc8f', '#6d597a', '#3d405b', '#b56576', '#9c9c9c',
            '#52796f', '#e9c46a']
+# 時間組成各類別固定用同一個顏色與堆疊順序，不同報告才能對著看。順序經過色盲可辨識度檢查，不要任意調換
+CAT_COLORS = {
+    'Prober/Tester 回覆等待': '#257de0', '光學對位掃描': '#f47230', '軸移動': '#00b894',
+    '固定延遲 (Delay)': '#f2a600', '等待 subprocess': '#ee7fac', 'Vision': '#008a17',
+    'DAQ/光功率讀值': '#6a4ce2', '資料存檔': '#ec4647'}
+CAT_OTHER = '其他'
+CAT_OTHER_COLOR = '#a8adb3'
+WARN_COLOR = '#b00020'
 ALL_FORMATS = ('html', 'pdf', 'xlsx', 'md', 'json', 'png')
 FORMAT_LABELS = {'html': 'HTML', 'pdf': 'PDF', 'xlsx': 'Excel', 'md': 'Markdown', 'json': 'JSON',
                  'png': 'PNG 圖檔'}
@@ -1230,6 +1532,121 @@ def fig_png(fig, dpi=130) -> bytes:
     return buf.getvalue()
 
 
+def _category_stack(d: pd.DataFrame):
+    """把類別欄整理成 [(名稱, 數值, 顏色)]。自訂類別用沒出現的內建類別的顏色；佔比很小或沒有顏色可用的併入「其他」。"""
+    d = d.fillna(0)
+    total = d.sum()
+    big = [c for c in d.columns if total[c] >= 0.005 * max(total.sum(), 1e-9)]
+    color = {c: CAT_COLORS[c] for c in big if c in CAT_COLORS}
+    free = [v for k, v in CAT_COLORS.items() if k not in color]
+    custom = sorted(c for c in big if c not in CAT_COLORS and not c.startswith(CAT_OTHER) and c != 'SECS/GEM')
+    color.update(zip(custom, free))
+    rank = list(CAT_COLORS.values())
+    out = [(c, d[c], color[c]) for c in sorted(color, key=lambda c: rank.index(color[c]))]
+    rest = d[[c for c in d.columns if c not in color]].sum(axis=1)
+    if rest.sum() > 0:
+        out.append((CAT_OTHER, rest, CAT_OTHER_COLOR))
+    return out
+
+
+def _stacked_bars(ax, x, d: pd.DataFrame, width: float, gap: bool):
+    bottom = None
+    for name, v, color in _category_stack(d):
+        v = v.to_numpy()
+        ax.bar(x, v, bottom=bottom, label=name, color=color, width=width,
+               edgecolor='white', linewidth=0.8 if gap else 0)
+        bottom = v if bottom is None else bottom + v
+
+
+def chart_die_map(m: pd.DataFrame, slow_ratio: float):
+    """晶圓座標圖: 每個 XY 位置的 Die 週期。只有一排、或座標太少時看不出分布，不畫。"""
+    if len(m) < 6 or m['x'].nunique() < 2 or m['y'].nunique() < 2:
+        return None
+    plt = _plt()
+    from matplotlib.colors import LinearSegmentedColormap
+    g = m.pivot(index='y', columns='x', values='cycle_median_s')
+    ny, nx = g.shape
+    med = float(m['cycle_median_s'].median())
+    lo, top = float(m['cycle_median_s'].min()), float(m['cycle_median_s'].max())
+    hi = max(min(top, med * slow_ratio), lo + 1)        # 少數特別慢的 die 不要把其他位置的差異壓平
+    cmap = LinearSegmentedColormap.from_list('pla_seq', ['#cce3fd', '#6aabf1', '#257de0', '#0e3d7e'])
+    fig, ax = plt.subplots(figsize=(min(13, max(6, 0.62 * nx + 2.5)), min(11, max(3.2, 0.42 * ny + 1.8))))
+    pc = ax.pcolormesh(range(nx + 1), range(ny + 1), g.to_numpy(), cmap=cmap, vmin=lo, vmax=hi,
+                       edgecolors='white', linewidth=2 if len(m) < 400 else 0.5)
+    if nx <= 20 and ny <= 25:
+        for i in range(ny):
+            for j in range(nx):
+                v = g.iat[i, j]
+                if v == v:
+                    ax.text(j + .5, i + .5, f'{v:.0f}', ha='center', va='center', fontsize=8,
+                            color='white' if (v - lo) / (hi - lo) > 0.5 else '#191919')
+    ex, ey = max(1, nx // 25 + 1), max(1, ny // 25 + 1)
+    ax.set_xticks([j + .5 for j in range(0, nx, ex)])
+    ax.set_xticklabels([str(c) for c in g.columns[::ex]])
+    ax.set_yticks([i + .5 for i in range(0, ny, ey)])
+    ax.set_yticklabels([str(c) for c in g.index[::ey]])
+    ax.invert_yaxis()
+    ax.tick_params(length=0)
+    for sp in ax.spines.values():
+        sp.set_visible(False)
+    ax.set_xlabel('X (XY 回覆的第一個數字)')
+    ax.set_ylabel('Y (第二個數字)')
+    ax.set_title('各座標的 Die 週期 (秒，穩定狀態)')
+    fig.colorbar(pc, ax=ax, label='秒', extend='max' if top > hi else 'neither')
+    return fig
+
+
+def charts_trend(items: List[TrendItem], T: Dict[str, pd.DataFrame]):
+    """趨勢圖: 週期折線 (中位與 P90) 與時間組成堆疊圖。"""
+    d = T['趨勢總表'].dropna(subset=['cycle_median_s']).reset_index(drop=True)
+    if len(d) < 2:
+        return {}
+    plt = _plt()
+    ch, x = {}, list(range(len(d)))
+    every = max(1, len(d) // 30 + (len(d) % 30 > 0)) if len(d) > 30 else 1
+    names = [s if len(s) <= 28 else s[:12] + '…' + s[-15:] for s in d['label']]
+
+    def xaxis(ax):
+        ax.set_xticks(x[::every])
+        ax.set_xticklabels(names[::every], rotation=35, ha='right', fontsize=8)
+        ax.set_xlim(-0.6, len(d) - 0.4)
+        ax.set_axisbelow(True)
+        for k in ('top', 'right'):
+            ax.spines[k].set_visible(False)
+
+    fig, ax = plt.subplots(figsize=(13, 5))
+    ax.plot(x, d['cycle_p90_s'], color='#f47230', lw=2, marker='o', ms=5, label='P90')
+    ax.plot(x, d['cycle_median_s'], color='#257de0', lw=2, marker='o', ms=6, label='中位數')
+    f = d[d['flag'] != '']
+    if len(f):
+        ax.scatter(f.index, f['cycle_median_s'], s=150, facecolors='none', edgecolors=WARN_COLOR, linewidths=2,
+                   zorder=5, label='和其他份差很多')
+        for r in f.itertuples():
+            ax.annotate(f'{r.flag} {r.diff_pct:+.0f}%', (r.Index, r.cycle_median_s), xytext=(13, 0),
+                        textcoords='offset points', ha='left', va='center', fontsize=9, color='#191919',
+                        bbox=dict(boxstyle='round,pad=0.15', fc='white', ec='none', alpha=.85), zorder=6)
+    xaxis(ax)
+    ax.margins(y=0.15)
+    ax.set_ylabel('Die 週期 (秒)')
+    ax.set_title('Die 週期趨勢 (依 log 開始時間排列)')
+    ax.legend(frameon=False, fontsize=9)
+    ax.grid(axis='y', alpha=.3)
+    ch['Die 週期趨勢'] = fig
+
+    c = T['Die組成趨勢']
+    if not c.empty:
+        fig, ax = plt.subplots(figsize=(13, 5))
+        _stacked_bars(ax, x, c.drop(columns=['label']), 0.7, gap=len(d) < 100)
+        xaxis(ax)
+        ax.set_ylabel('每顆 die 中位秒數')
+        ax.set_title('每顆 Die 時間組成趨勢')
+        hd, lb = ax.get_legend_handles_labels()       # 圖例上下順序和堆疊一致
+        ax.legend(hd[::-1], lb[::-1], fontsize=9, loc='center left', bbox_to_anchor=(1.0, 0.5), frameon=False)
+        ax.grid(axis='y', alpha=.3)
+        ch['Die 時間組成趨勢'] = fig
+    return ch
+
+
 def charts_single(R: Result):
     """回傳 {圖名: matplotlib Figure}。"""
     plt = _plt()
@@ -1259,20 +1676,18 @@ def charts_single(R: Result):
     cyc = T['Die週期']
     if not cyc.empty:
         cats = [c for c in cyc.columns if c not in DIE_META]
-        order = cyc[cats].sum().sort_values(ascending=False).index.tolist()
         fig, ax = plt.subplots(figsize=(13, 5))
-        bottom = None
-        for i, c in enumerate(order):
-            v = cyc[c].fillna(0)
-            ax.bar(cyc['die_no'], v, bottom=bottom, label=c, color=PALETTE[i % len(PALETTE)],
-                   width=.8 if len(cyc) < 300 else 1.0)
-            bottom = v if bottom is None else bottom + v
+        _stacked_bars(ax, cyc['die_no'].to_numpy(), cyc[cats], .8 if len(cyc) < 300 else 1.0, gap=len(cyc) < 100)
+        ax.set_axisbelow(True)
         ax.set_xlabel('Die 序號')
         ax.set_ylabel('秒')
         ax.set_title(f'每顆 Die 的週期時間分解 ({R.die_process})')
         ax.legend(fontsize=8, ncol=5, loc='upper center', bbox_to_anchor=(0.5, -0.12), frameon=False)
         ax.grid(axis='y', alpha=.3)
         ch['Die 週期分解'] = fig
+        fig = chart_die_map(T['Die座標週期'], R.opt.rules.slow_die_ratio)
+        if fig is not None:
+            ch['晶圓座標圖'] = fig
 
     hs = T['Prober握手統計']
     if not hs.empty:
@@ -1616,6 +2031,26 @@ def _safe_name(s: str) -> str:
     return re.sub(r'[^\w\-. ]+', '_', s, flags=re.UNICODE).strip() or 'chart'
 
 
+def _can_write(path: str) -> bool:
+    if not os.path.exists(path):
+        return True
+    try:
+        with open(path, 'ab'):
+            return True
+    except PermissionError:
+        return False
+
+
+def _free_path(path: str, notes: List[str]) -> str:
+    """舊報告正被別的程式開著 (Windows 上用 Excel 或 PDF 閱讀器開啟時很常見) 就換檔名，不要讓整次分析白跑。"""
+    if _can_write(path):
+        return path
+    base, ext = os.path.splitext(path)
+    new = f'{base}_{time.strftime("%Y%m%d_%H%M%S")}{ext}'
+    notes.append(f'{os.path.basename(path)} 正被其他程式開啟，改存成 {os.path.basename(new)}')
+    return new
+
+
 def write_report(rep: Report, out_dir: str, stem: str, formats: List[str], charts_on: bool,
                  progress: ProgressFn = _noop, p0=0.93) -> Dict[str, str]:
     files, notes = {}, []
@@ -1636,22 +2071,22 @@ def write_report(rep: Report, out_dir: str, stem: str, formats: List[str], chart
         files['png'] = cdir
     if 'html' in formats:
         progress(p0, '寫 HTML…')
-        p = os.path.join(out_dir, f'{stem}.html')
+        p = _free_path(os.path.join(out_dir, f'{stem}.html'), notes)
         write_report_html(rep, p, pngs)
         files['html'] = p
     if 'md' in formats:
-        p = os.path.join(out_dir, f'{stem}.md')
+        p = _free_path(os.path.join(out_dir, f'{stem}.md'), notes)
         write_report_md(rep, p, png_files)
         files['md'] = p
         if pngs and not png_files:
             notes.append('Markdown 裡的圖需要同時勾選 PNG 才會附上')
     if 'json' in formats:
-        p = os.path.join(out_dir, f'{stem}_summary.json')
+        p = _free_path(os.path.join(out_dir, f'{stem}_summary.json'), notes)
         write_report_json(rep, p)
         files['json'] = p
     if 'pdf' in formats:
         progress(p0 + 0.03, '寫 PDF…')
-        p = os.path.join(out_dir, f'{stem}.pdf')
+        p = _free_path(os.path.join(out_dir, f'{stem}.pdf'), notes)
         try:
             write_report_pdf(rep, p)
             files['pdf'] = p
@@ -1667,6 +2102,13 @@ def write_report(rep: Report, out_dir: str, stem: str, formats: List[str], chart
     return files
 
 
+_XL_BAD = re.compile(r'[\x00-\x08\x0b\x0c\x0e-\x1f]')      # Excel 不接受的控制字元
+
+
+def _xl_text(v):
+    return _XL_BAD.sub('?', v) if isinstance(v, str) else v
+
+
 def write_excel(path, sheets: Dict[str, pd.DataFrame], max_rows: int, info_rows=None):
     """回傳 (提示訊息, 實際寫出的路徑)。沒有 openpyxl 時改寫 CSV，路徑回傳 CSV 所在資料夾。"""
     notes = []
@@ -1680,6 +2122,7 @@ def write_excel(path, sheets: Dict[str, pd.DataFrame], max_rows: int, info_rows=
                 t.to_csv(f'{base}_{name}.csv', index=False, encoding='utf-8-sig')
         return ['沒有安裝 openpyxl，Excel 改成多個 CSV (檔名開頭 ' + os.path.basename(base) + '_)'], \
             os.path.dirname(os.path.abspath(path))
+    path = _free_path(path, notes)
     with pd.ExcelWriter(path, engine='openpyxl') as w:
         if info_rows:
             pd.DataFrame(info_rows, columns=['item', 'value']).to_excel(w, sheet_name='說明', index=False)
@@ -1694,7 +2137,9 @@ def write_excel(path, sheets: Dict[str, pd.DataFrame], max_rows: int, info_rows=
                 if pd.api.types.is_datetime64_any_dtype(t[c]):
                     t[c] = t[c].dt.strftime('%Y-%m-%d %H:%M:%S.%f').str[:-3]
                 elif isinstance(t[c].dtype, pd.CategoricalDtype):
-                    t[c] = t[c].astype(str)
+                    t[c] = t[c].astype(str).map(_xl_text)
+                elif not pd.api.types.is_numeric_dtype(t[c]):
+                    t[c] = t[c].map(_xl_text)
             t.to_excel(w, sheet_name=name[:31], index=False)
     return notes, path
 
@@ -1707,7 +2152,7 @@ def info_rows(R: Result):
             ('壓縮重複輪詢', o.collapse), ('時間範圍', f'{o.since or ""} ~ {o.until or ""}'),
             ('只看流程', ','.join(o.include)), ('排除流程', ','.join(o.exclude)),
             ('Die 流程設定', o.die_process), ('Die 流程 (實際)', R.die_process or '無'),
-            ('握手 listener 設定', o.listener), ('握手 listener (實際)', R.listener or '無'),
+            ('自訂規則檔', o.rules.path or '無'), ('握手 listener 設定', o.listener), ('握手 listener (實際)', R.listener or '無'),
             ('解析秒數', f'{i.seconds:.1f}')]
 
 
@@ -1723,12 +2168,13 @@ def _json_single(R: Result) -> dict:
         'time_range': {'start': R.df['ts_first'].min(), 'end': R.df['ts'].max()},
         'options': {'collapse': R.opt.collapse, 'since': R.opt.since, 'until': R.opt.until,
                     'include': R.opt.include, 'exclude': R.opt.exclude, 'die_process': R.opt.die_process,
-                    'listener': R.opt.listener},
+                    'listener': R.opt.listener, 'rules': R.opt.rules.path or None},
         'resolved': {'die_process': R.die_process, 'listener': R.listener},
         'metrics': R.metrics,
         'summary': R.summary,
         'die_cycles': cyc[[c for c in ('die_no', 'run', 'xy', 'start', 'cycle_s', 'bin', 'note')
                            if c in cyc.columns]] if not cyc.empty else [],
+        'die_steps': T['Die內步驟平均'],
         'top_steps': T['步驟耗時統計'].head(50),
         'handshakes': T['Prober握手統計'],
         'subprocess_waits': T['subprocess等待'],
@@ -1750,7 +2196,7 @@ def write_single(R: Result, out_dir: str, progress: ProgressFn = _noop) -> Dict[
         files['xlsx'] = p_
     if o.write_events_csv and not big:
         progress(0.91, '寫 events.csv…')
-        p = os.path.join(out_dir, 'events.csv')
+        p = _free_path(os.path.join(out_dir, 'events.csv'), notes)
         R.df.drop(columns=['extra']).to_csv(p, index=False, encoding='utf-8-sig', chunksize=100_000)
         files['events'] = p
     elif o.write_events_csv and big:
@@ -1768,7 +2214,7 @@ def write_single(R: Result, out_dir: str, progress: ProgressFn = _noop) -> Dict[
               ('subprocess 等待統計', T['subprocess等待'], 20),
               ('Prober/Tester 握手等待統計', T['Prober握手統計'], 20),
               ('每顆 Die 內 > 2 秒的步驟', T['Die長步驟統計'], 25),
-              ('異常慢的單一步驟 (比同步驟其他次慢 5 倍以上)',
+              (f'異常慢的單一步驟 (比同步驟其他次慢 {o.rules.outlier_factor:g} 倍以上)',
                T['異常慢步驟'].drop(columns=['msg'], errors='ignore'), 20),
               ('警示事件', T['警示'], 30),
               ('流程摘要', T['流程摘要'], 40),
@@ -1835,6 +2281,43 @@ def write_compare(A: Result, B: Result, C, out_dir: str, progress: ProgressFn = 
     return files
 
 
+def write_trend(items: List[TrendItem], T, S: List[str], out_dir: str, o: Options,
+                progress: ProgressFn = _noop) -> Dict[str, str]:
+    os.makedirs(out_dir, exist_ok=True)
+    fmts = parse_formats(o.formats)
+    files, notes = {}, []
+    if 'xlsx' in fmts:
+        progress(0.9, '寫趨勢 Excel…')
+        n_, p_ = write_excel(os.path.join(out_dir, 'trend.xlsx'), T, o.excel_max_rows,
+                             [('版本', __version__), ('log 份數', len(items)), ('自訂規則檔', o.rules.path or '無')])
+        notes += n_
+        files['xlsx'] = p_
+    figures = {}
+    if o.charts and any(f in fmts for f in ('html', 'pdf', 'md', 'png')):
+        progress(0.92, '畫趨勢圖…')
+        try:
+            figures = charts_trend(items, T)
+        except Exception as e:
+            notes.append(f'畫圖失敗: {e}')
+    S = S + [f'⚠ {n}' for n in notes]
+    tables = [('趨勢總表', T['趨勢總表'].drop(columns=['path']), 200),
+              ('每顆 Die 時間組成 (中位秒數)', T['Die組成趨勢'], 200),
+              ('各份之間差最多的步驟 (每顆 die 平均秒數)', T['Die步驟趨勢'], 25),
+              ('全部指標', T['指標趨勢'], 80)]
+    js = {'tool': 'process_log_analyzer', 'version': __version__, 'type': 'trend',
+          'generated_at': pd.Timestamp.now().isoformat(timespec='seconds'), 'summary': S,
+          'logs': T['趨勢總表'], 'metrics': {x.label: x.metrics for x in items}}
+    rep = Report('Process Log 趨勢', f'{len(items)} 份 log ｜ process_log_analyzer v{__version__} ｜ '
+                                     f'產生於 {pd.Timestamp.now():%Y-%m-%d %H:%M}', S, figures, tables, js)
+    if 'xlsx' not in fmts:
+        rep.more_note = '勾選 Excel 輸出可看完整內容'
+    out = write_report(rep, out_dir, 'trend_report', fmts, o.charts, progress)
+    extra = out.pop('_notes', [])
+    files.update(out)
+    files['summary'] = S + [f'⚠ {n}' for n in extra]       # type: ignore
+    return files
+
+
 def main_report_file(files: Dict[str, str]) -> Optional[str]:
     for k in ('html', 'pdf', 'md', 'xlsx', 'json'):
         if files.get(k):
@@ -1866,6 +2349,37 @@ def run_compare(path_a, path_b, out_dir, opt_a, opt_b=None, label_a='', label_b=
     return A, B, C, files
 
 
+def run_trend(paths, out_dir, opt, threshold=10.0, progress=_noop, cancel=None):
+    """分析多份 log (或以前輸出的 report_summary.json) 並排成趨勢。壞掉的檔案會跳過並寫在摘要。"""
+    if not threshold > 0:
+        raise ValueError('標記門檻要大於 0')
+    files_in = expand_logs(paths)
+    if len(files_in) < 2:
+        raise ValueError(f'趨勢至少要 2 份 log，目前只有 {len(files_in)} 份')
+    items, skipped, n = [], [], len(files_in)
+    for i, p in enumerate(files_in):
+        if cancel is not None and cancel.is_set():
+            raise Cancelled()
+        name = os.path.basename(p)
+
+        def prog(q, m, i=i, name=name):
+            progress((i + q) / n * 0.88, f'[{i + 1}/{n}] {name}: {m}')
+        try:
+            items.append(_trend_from_json(p) if p.lower().endswith('.json')
+                         else _trend_from_result(analyze(p, opt, progress=prog, cancel=cancel)))
+        except MemoryError:
+            raise MemoryError(f'分析 {name} 時記憶體不足。請用「排除流程」或「最多讀取行數」縮小範圍再試一次。')
+        except (ValueError, OSError, EOFError, KeyError, TypeError) as e:       # 後兩個: JSON 內容缺欄位
+            skipped.append(f'{name}: {e}')
+    if len(items) < 2:
+        raise ValueError('能分析的 log 不到 2 份。跳過的檔案: ' + '；'.join(skipped))
+    T, S = build_trend(items, threshold)
+    S += [f'⚠ 跳過無法分析的檔案 {x}' for x in skipped]
+    files = write_trend(items, T, S, out_dir, opt, progress)
+    progress(1.0, '完成')
+    return items, T, files
+
+
 def size_warning(path) -> str:
     mb = os.path.getsize(path) / 1e6
     if mb > LARGE_FILE_MB:
@@ -1890,6 +2404,7 @@ HELP_MD = r'''
 - 哪個步驟、哪個 subprocess 最耗時？哪一次特別慢？
 - 換針、改 recipe、改參數之後，是變快還是變慢？差在哪個步驟？
 - log 裡一堆 FAILED，哪些是正常輪詢，哪些要看？
+- 這幾週跑了很多片 wafer，哪一片特別慢？機台是不是越跑越慢？
 
 它只讀 log，不連機台，也不會改動原始檔。
 
@@ -1934,7 +2449,16 @@ python process_log_analyzer.py
 
 時間窗切到半顆 die 沒有關係，見 4.6 與 4.9 的說明。
 
-### 2.4 命令列
+### 2.4 GUI：多份趨勢
+
+1. 切到「多份趨勢」分頁。
+2. 按「加入檔案…」或「加入資料夾…」，加入兩份以上的 log。加入的順序沒有關係，程式會依 log 的開始時間排列。
+3. 需要的話調整「週期差幾 % 以上要標記」，預設 10。
+4. 按「開始分析」。
+
+以前用 JSON 格式輸出的 `report_summary.json` 也可以加進來，不用重新解析原始 log。算法見 4.10。
+
+### 2.5 命令列
 
 單一分析、比對兩份、同一份 log 比對兩段時間：
 
@@ -1950,7 +2474,16 @@ python process_log_analyzer.py compare tool.log tool.log -o cmp --since-a 08:00 
 
 `examples/sample_process.log` 是 repo 附的虛構範例 log，可以直接拿來試。
 
+多份 log 排成趨勢（可以給檔案、資料夾、萬用字元，或以前輸出的 JSON）：
+
+```
+python process_log_analyzer.py trend logs/ -o trend
+python process_log_analyzer.py trend history/*/report_summary.json -o trend --threshold 5
+```
+
 常用選項：
+- `--rules 規則檔.json`：自訂分類、警示與門檻，見 3 的「自訂規則檔」。
+- `--threshold N`（只有 `trend` 有）：Die 週期和其他份差幾 % 以上要標記，預設 10。
 - `-o 資料夾`：輸出資料夾，預設 `log_analysis`。
 - `--formats html,pdf,xlsx,md,json,png`：輸出格式，逗號分隔，預設 `html,xlsx`。
 - `--since`、`--until`：時間範圍（`analyze` 用）。`compare` 用 `--since-a`、`--until-a`、`--since-b`、`--until-b`。
@@ -1962,7 +2495,7 @@ python process_log_analyzer.py compare tool.log tool.log -o cmp --since-a 08:00 
 - `--no-collapse`、`--no-charts`：不壓縮重複輪詢、不畫圖。`--no-events-csv`（只有 `analyze` 有）：不輸出 `events.csv`。
 - `--top N`：「耗時最多的步驟」列幾筆，預設 30。
 - `--formats` 也接受別名：`excel` = `xlsx`、`markdown` = `md`、`htm` = `html`、`images` = `png`。
-- `analyze -h` 或 `compare -h`：看全部選項與說明。
+- `analyze -h`、`compare -h` 或 `trend -h`：看全部選項與說明。
 - `gui` 或 `--gui`：開圖形介面，和不帶參數一樣。
 
 舊寫法 `python process_log_analyzer.py tool.log` 仍可用，等同 `analyze`。檔名打錯時會直接提示找不到檔案。
@@ -2000,6 +2533,31 @@ python process_log_analyzer.py compare tool.log tool.log -o cmp --since-a 08:00 
 - 流程送出回覆給 Prober/Tester 之後，用來等對方下一個指令的 subprocess。預設 `auto`：自動選「最常緊接在 Send Answer 之後被啟動」的 subprocess（至少 3 次），摘要第一段會寫出選到哪一個。
 - 自動偵測選錯時，填完整名稱。找不到時，握手相關的表會是空的，其他部分照常。
 
+### 自訂規則檔
+
+你的 recipe 命名和內建關鍵字不同，太多步驟落在「其他」，或太多正常的 FAILED 被列為「需檢查」時，用規則檔補充，不用改程式。檔案是 JSON，四個部分都可以省略：
+
+```
+{
+  "categories": [
+    {"name": "接觸 (Z 軸)", "step": "^\\(Z_TABLE"}
+  ],
+  "alerts": [
+    {"name": "清針", "pattern": "Starting Process: Clean Needles"}
+  ],
+  "normal_failed": ["Message Open Time"],
+  "thresholds": {"slow_die_ratio": 1.2, "outlier_factor": 5, "outlier_min_s": 10}
+}
+```
+
+- `categories`：時間組成的分類。`step` 比對步驟名，`msg` 比對訊息，兩個都寫就要同時符合。由上往下判斷，都不符合才用內建規則。
+- `alerts`：額外的警示，`pattern` 比對訊息。內建警示照常運作。
+- `normal_failed`：步驟名或訊息含這些字的 FAILED 視為正常。
+- `thresholds`：`slow_die_ratio` 是慢的 die 的倍數（預設 1.3），`outlier_factor`、`outlier_min_s` 是異常慢步驟的倍數與最少秒數（預設 5 與 10）。
+- `step`、`msg`、`pattern` 是正規表示式，不分大小寫。括號等特殊字元前面要加反斜線，在 JSON 裡要寫成兩個。
+- `_` 開頭的欄位當成註解。寫錯時會指出是哪一條，不會默默忽略。
+- 用了規則檔，摘要會寫出檔名。比對與趨勢時，每一份都套用同一個規則檔。
+
 ### 最多讀取行數
 
 - 只讀檔案最前面的 N 行，0 為不限。
@@ -2025,7 +2583,7 @@ python process_log_analyzer.py compare tool.log tool.log -o cmp --since-a 08:00 
 - **PDF**：用 matplotlib 產生，適合寄信或歸檔。內容是摘要、每張圖一頁、重點表格（每張表最多 25 列、9 欄）。
 - **Excel**：完整表格，每個主題一張工作表。要排序、篩選、追到行號時用它。
 - **Markdown (.md)**：文字版摘要，可貼進筆記或 wiki。
-- **JSON**：指標摘要。適合每片 wafer 存一份，之後畫長期趨勢。
+- **JSON**：指標摘要。適合每片 wafer 存一份，之後放進「多份趨勢」。
 - **PNG 圖檔**：每張圖一個檔，貼簡報用。
 
 另外有兩個勾選：
@@ -2161,6 +2719,8 @@ listener 是哪一個流程：預設自動偵測，選「最常緊接在 Send An
 5. 以 `DAQ` 開頭或含 `OPM`：DAQ/光功率讀值。`Save Data`、`Create New Part`：資料存檔。含 `SECS GEM`：SECS/GEM。
 6. 含 `Vision`、`Acquire`、`Shape`、`Autofocus`：Vision。都不符合：其他 (邏輯/字串/計時)。
 
+自訂規則檔的 `categories` 會在這些規則之前先判斷。圖表裡每個類別固定用同一個顏色，佔比不到 0.5% 的類別併入「其他」；表格不合併。
+
 **慢的 die**：週期超過穩定狀態中位數 1.3 倍的 die，摘要會列出最慢 5 顆，並附上該顆裡超過 60 秒的步驟當作原因（握手等待不列）。
 
 **每顆 die 的步驟貢獻（「Die內步驟平均」表）**：
@@ -2169,6 +2729,12 @@ listener 是哪一個流程：預設自動偵測，選「最常緊接在 Send An
 - 原因一：第一顆含暖機，會把平均拉高。
 - 原因二：半顆 die 只有一部分步驟，放進來會把平均拉低。
 - 這樣算出來的數字不受時間窗長短、die 數多寡影響，所以兩份 log 可以直接相減比較。
+
+**晶圓座標圖**：Die 流程送出的 `XY a b` 回覆就是座標，a 當成 X、b 當成 Y。每一格是那個座標的週期（穩定狀態的 die；同一座標量多次時取中位數）。
+- 用途是看慢的 die 是不是集中在某個區域。
+- 座標軸只列出 log 裡出現過的值，不代表實際間距，Y 往下增加，方向可能和機台畫面不同。
+- 顏色上限是中位數的 1.3 倍（規則檔有改 `slow_die_ratio` 就用那個值），超過的都是最深色，實際秒數看格子裡的數字。
+- 座標少於 6 個，或只有一排時不畫。
 
 ### 4.7 異常慢的步驟
 
@@ -2236,6 +2802,15 @@ listener 是哪一個流程：預設自動偵測，選「最常緊接在 Send An
 
 其他欄位：`median_s_A`、`median_s_B` 是單次耗時的中位數，`delta_median_s` 與 `median_ratio` 是它們的差與比。`delta_s` 大但中位數沒變，代表是次數變多，不是單次變慢。`Die組成比對` 工作表的欄位是 `category`、`A_median_s`、`B_median_s`、`diff_s`。
 
+### 4.10 趨勢報告的算法
+
+- 每份 log 先各自做一次單一分析，再依開始時間排列。只保留指標，所以一次放很多份也不會佔太多記憶體。
+- **標記偏慢 / 偏快**：每份的 Die 週期中位數，和**其他份**的中位數比（把自己拿掉），差 10% 以上就標記。門檻可以調。有 Die 週期的 log 至少要 3 份，只有 2 份時分不出是誰不正常，只列數字。
+- **`main_cause`**：被標記的那份，每顆 die 平均秒數和其他份差最多的步驟。JSON 是舊版輸出、裡面沒有步驟資料時，改列類別。
+- **持續變慢 / 變快**：每份只差一點，但一直往同一個方向走，單看每一份不會被標記。5 份以上時會另外檢查：兩兩之間至少八成方向一致（tau 0.6 以上），而且從第一份到最後一份的變化達到門檻的一半，摘要就會提醒。
+- 分析不了的檔案會跳過並寫在摘要，不會讓整批停下來。
+- recipe 不同的 log 放在一起比沒有意義，請先分開。
+
 ## 5. 怎麼讀報告
 
 ### 輸出檔
@@ -2250,6 +2825,10 @@ listener 是哪一個流程：預設自動偵測，選「最常緊接在 Send An
 - `events.csv`：逐筆事件（有勾才有，大檔自動略過）。
 
 比對：檔名開頭換成 `compare_report`（例如 `compare_report.html`、`compare_report.pdf`、`compare_report_summary.json`、`compare_report_charts/`），Excel 是 `compare.xlsx`。
+
+趨勢：檔名開頭是 `trend_report`，Excel 是 `trend.xlsx`（工作表 `趨勢總表`、`Die組成趨勢`、`Die步驟趨勢`、`指標趨勢`）。
+
+舊報告正被其他程式開著（例如 Excel）而無法覆寫時，會改存成加上日期時間的新檔名，並在摘要註明。
 
 GUI 的「開啟報告」依序開 HTML、PDF、Markdown、Excel、JSON 裡第一個有產生的。
 
@@ -2270,6 +2849,7 @@ GUI 的「開啟報告」依序開 HTML、PDF、Markdown、Excel、JSON 裡第�
 - `subprocess等待`、`subprocess明細`：統計與逐次明細。
 - `Prober握手統計`、`Prober握手明細`、`收到的指令`：握手相關。
 - `Die週期`：每顆 die 的座標、起訖、週期、BIN、各類別秒數、備註。
+- `Die座標週期`：每個 XY 座標的 die 數、週期中位數、最大值、和整體中位數差幾 %。
 - `Die長步驟統計`、`Die內步驟平均`：die 內單次超過 2 秒的步驟；每顆 die 的步驟貢獻（4.6）。
 - `ProfileScan結果`：Die 流程每次 Profile Scan 的最大值、最終值、耗時。
 - `異常慢步驟`、`警示`、`FAILED分類`：對應 4.7、4.8。
@@ -2307,7 +2887,7 @@ GUI 的「開啟報告」依序開 HTML、PDF、Markdown、Excel、JSON 裡第�
 
 ## 7. 限制與注意事項
 
-- **依賴步驟命名**：時間組成分類、握手、subprocess、警示、FAILED 分類都靠步驟名與訊息裡的英文關鍵字。這些是照這台機台的 recipe 寫的。別的 recipe 命名不同時，分類可能落到「其他」或「需檢查」，數字本身仍然正確，只是歸類不準。
+- **依賴步驟命名**：時間組成分類、握手、subprocess、警示、FAILED 分類都靠步驟名與訊息裡的英文關鍵字。這些是照這台機台的 recipe 寫的。別的 recipe 命名不同時，分類可能落到「其他」或「需檢查」，數字本身仍然正確，只是歸類不準。分類、警示、正常的 FAILED 可以用自訂規則檔補充；握手與 subprocess 的關鍵字目前不能改。
 - **Die 的判斷**：靠 Die 流程送出 `BIN` 回覆。recipe 不送 BIN，或 Die 流程名稱填錯，就沒有 Die 週期。如果 Die 流程是「每顆 die 啟動一次」的寫法，每顆都會被當成第一顆，穩定狀態的排除與每顆 die 基準會失效。
 - **步驟名只是標籤**：統計以步驟名分組。範例 log 有步驟名叫 `Adv Delay: 500ms`、實際等 1000 ms 的情況，會和真正 500 ms 的混在同一組。
 - **時間解析度**：時間戳只到毫秒。耗時幾毫秒的步驟誤差比例大，適合看總量，不適合看單次。
@@ -2344,7 +2924,7 @@ GUI 的「開啟報告」依序開 HTML、PDF、Markdown、Excel、JSON 裡第�
 
 ### 想長期追蹤每片 wafer 的 Die 週期，怎麼做？
 
-每片 wafer 分析一次，勾選 JSON 輸出，各存到不同資料夾。JSON 裡是指標摘要（Die 數、週期中位數、P90、各類別秒數、警示數等），之後用 Excel 或自己的腳本彙整成趨勢即可。
+用「多份趨勢」分頁或 `trend` 子命令，一次放入所有 log（見 2.4 與 4.10）。log 很大或不想長期保存時，每片 wafer 分析時勾選 JSON、各存到不同資料夾，之後把這些 `report_summary.json` 加進趨勢就好，不用再讀原始 log。
 '''
 
 SETTINGS_FILE = os.path.join(os.path.expanduser('~'), '.process_log_analyzer.json')
@@ -2504,6 +3084,7 @@ def launch_gui():
     style.theme_use('clam')          # clam 可以完整自訂顏色，淺色深色都一致
     theme = {'mode': cfg.get('theme', 'auto'), 'cur': None, 'os_dark': detect_os_dark()}
     text_widgets: List[tk.Text] = []
+    list_widgets: List[tk.Listbox] = []
 
     def resolved():
         if theme['mode'] in ('light', 'dark'):
@@ -2603,8 +3184,9 @@ def launch_gui():
         out_txt.tag_configure('warn', foreground=c['warn'])
         out_txt.tag_configure('ok', foreground=c['ok'])
         out_txt.tag_configure('muted', foreground=c['muted'])
-        toc.configure(bg=c['text_bg'], fg=c['fg'], selectbackground=c['sel_bg'], selectforeground=c['sel_fg'],
-                      highlightbackground=c['border'])
+        for t in list_widgets:
+            t.configure(bg=c['text_bg'], fg=c['fg'], selectbackground=c['sel_bg'], selectforeground=c['sel_fg'],
+                        highlightbackground=c['border'])
         set_titlebar_dark(name == 'dark')
 
     def os_theme_watcher():     # 背景執行緒: 每 3 秒看一次系統深淺色
@@ -2627,10 +3209,12 @@ def launch_gui():
         'max_lines': tk.StringVar(value='0'), 'max_events': tk.StringVar(value='2000000'),
         'die': tk.StringVar(value=cfg.get('die') or 'auto'),
         'listener': tk.StringVar(value=cfg.get('listener') or 'auto'),
+        'rules': tk.StringVar(value=cfg.get('rules') or ''), 'threshold': tk.StringVar(value='10'),
         'collapse': tk.BooleanVar(value=True), 'events': tk.BooleanVar(value=cfg.get('events', True)),
         'charts': tk.BooleanVar(value=True),
         'theme': tk.StringVar(), 'status': tk.StringVar(value='就緒'),
     }
+    TREND_TAB, HELP_TAB = 2, 3       # 分頁順序: 單一分析、比對、趨勢、說明
     FV = {f: tk.BooleanVar(value=f in fmt_default) for f in ALL_FORMATS}
     THEME_NAMES = {'auto': '跟隨系統', 'light': '淺色', 'dark': '深色'}
     V['theme'].set(THEME_NAMES.get(theme['mode'], '跟隨系統'))
@@ -2685,11 +3269,15 @@ def launch_gui():
                 pass
         fit_notebook()
 
+    def wrap_to_master(lb):
+        # 捲軸出現或分頁寬度改變時也要重新換行，只靠視窗大小事件會抓到舊的寬度
+        lb.master.bind('<Configure>', lambda e: lb.configure(wraplength=max(260, e.width - 24)), add='+')
+
     def fit_notebook():
         # ttk.Notebook 預設跟最高的分頁一樣高；改成跟目前分頁一樣高，下面的設定區才不會被擠出去
         try:
             cur = root.nametowidget(nb.select())
-            if nb.index('current') == 2:
+            if nb.index('current') == HELP_TAB:
                 nb.configure(height=0)
             else:
                 cur.update_idletasks()
@@ -2776,7 +3364,7 @@ def launch_gui():
     nb = ttk.Notebook(top)
     nb.pack(fill='x')
 
-    def file_row(parent, r, text, var, save_dir=False):
+    def file_row(parent, r, text, var, save_dir=False, types=(('Log', '*.log *.txt *.gz'), ('全部', '*.*'))):
         ttk.Label(parent, text=text).grid(row=r, column=0, sticky='w', padx=(0, 8), pady=4)
         ttk.Entry(parent, textvariable=var).grid(row=r, column=1, sticky='ew', pady=4)
 
@@ -2784,7 +3372,7 @@ def launch_gui():
             if save_dir:
                 p = filedialog.askdirectory(initialdir=var.get() or os.getcwd())
             else:
-                p = filedialog.askopenfilename(filetypes=[('Log', '*.log *.txt *.gz'), ('全部', '*.*')])
+                p = filedialog.askopenfilename(filetypes=list(types))
             if p:
                 var.set(p)
                 if not save_dir:
@@ -2831,6 +3419,58 @@ def launch_gui():
     wraps.append(tip)
 
     # 說明分頁
+    tt = ttk.Frame(nb, padding=10)
+    tt.columnconfigure(0, weight=1)
+    nb.add(tt, text='多份趨勢')
+    lf = ttk.Frame(tt)
+    lf.grid(row=0, column=0, sticky='ew')
+    trend_list = tk.Listbox(lf, activestyle='none', borderwidth=0, highlightthickness=1, font=F['ui'],
+                            exportselection=False, selectmode='extended', height=6)
+    tsb = ttk.Scrollbar(lf, command=trend_list.yview)
+    trend_list.configure(yscrollcommand=tsb.set)
+    tsb.pack(side='right', fill='y')
+    trend_list.pack(side='left', fill='both', expand=True)
+    list_widgets.append(trend_list)
+
+    def trend_add(paths):
+        have = set(trend_list.get(0, 'end'))
+        for p in paths:
+            if p not in have:
+                have.add(p)
+                trend_list.insert('end', p)
+                w = size_warning(p)
+                if w:
+                    log(w, 'warn')
+
+    def trend_add_files():
+        trend_add(filedialog.askopenfilenames(
+            filetypes=[('Log 或 JSON 摘要', '*.log *.txt *.gz *.json'), ('全部', '*.*')]))
+
+    def trend_add_dir():
+        d = filedialog.askdirectory()
+        if d:
+            try:
+                trend_add(expand_logs([d]))
+            except OSError as e:
+                messagebox.showwarning('沒有 log', str(e))
+
+    def trend_remove():
+        for i in reversed(trend_list.curselection()):
+            trend_list.delete(i)
+    fl = Flow(tt)
+    fl.grid(row=1, column=0, sticky='ew', pady=(6, 0))
+    flows.append(fl)
+    fl.add(ttk.Button(fl, text='加入檔案…', command=trend_add_files))
+    fl.add(ttk.Button(fl, text='加入資料夾…', command=trend_add_dir))
+    fl.add(ttk.Button(fl, text='移除選取', command=trend_remove))
+    fl.add(ttk.Button(fl, text='全部清除', command=lambda: trend_list.delete(0, 'end')))
+    fl.add(ttk.Label(fl, text='   週期差幾 % 以上要標記'))
+    fl.add(ttk.Entry(fl, textvariable=V['threshold'], width=6))
+    tip = ttk.Label(tt, text='提示: 加入兩份以上的 log，程式會依 log 開始時間排列，不用照順序加。'
+                             '也可以加入以前輸出的 report_summary.json，不用重新解析。', style='Muted.TLabel')
+    tip.grid(row=2, column=0, sticky='ew', pady=(6, 0))
+    wraps.append(tip)
+
     t3 = ttk.Frame(nb, padding=(0, 6, 0, 0))
     nb.add(t3, text='說明')
     hp = ttk.PanedWindow(t3, orient='horizontal')
@@ -2843,6 +3483,7 @@ def launch_gui():
     toc = tk.Listbox(toc_fr, activestyle='none', borderwidth=0, highlightthickness=1, font=F['ui'],
                      exportselection=False, height=1)   # height=1: 不撐高分頁，切到說明頁時才展開
     toc.pack(fill='both', expand=True)
+    list_widgets.append(toc)
     help_txt = tk.Text(txt_fr, wrap='char', borderwidth=0, highlightthickness=1, padx=18, pady=12,
                        font=F['body'], spacing1=2, spacing3=2, cursor='arrow', height=1, width=40)
     hsb = ttk.Scrollbar(txt_fr, command=help_txt.yview)
@@ -2865,26 +3506,30 @@ def launch_gui():
     hint = ttk.Label(opt_box, text='流程用逗號分隔，名稱包含即可。Die 流程與握手 listener 填 auto 會自動偵測。',
                      style='Muted.TLabel')
     hint.grid(row=5, column=1, columnspan=2, sticky='ew')
+    file_row(opt_box, 6, '自訂規則檔 (選用)', V['rules'], types=(('JSON', '*.json'), ('全部', '*.*')))
     wraps.append(hint)
     fl = Flow(opt_box)
-    fl.grid(row=6, column=0, columnspan=3, sticky='ew', pady=(6, 2))
+    fl.grid(row=7, column=0, columnspan=3, sticky='ew', pady=(6, 2))
     flows.append(fl)
     fl.add(ttk.Label(fl, text='最多讀取行數 (0=不限)'))
     fl.add(ttk.Entry(fl, textvariable=V['max_lines'], width=11))
     fl.add(ttk.Label(fl, text='   事件數上限'))
     fl.add(ttk.Entry(fl, textvariable=V['max_events'], width=11))
     fl = Flow(opt_box)
-    fl.grid(row=7, column=0, columnspan=3, sticky='ew', pady=2)
+    fl.grid(row=8, column=0, columnspan=3, sticky='ew', pady=2)
     flows.append(fl)
     fl.add(ttk.Checkbutton(fl, text='壓縮連續重複的輪詢行 (建議)', variable=V['collapse']))
     fl.add(ttk.Checkbutton(fl, text='畫圖', variable=V['charts']))
     fl.add(ttk.Checkbutton(fl, text='輸出 events.csv', variable=V['events']))
     fl = Flow(opt_box)
-    fl.grid(row=8, column=0, columnspan=3, sticky='ew', pady=(2, 2))
+    fl.grid(row=9, column=0, columnspan=3, sticky='ew', pady=(2, 2))
     flows.append(fl)
     fl.add(ttk.Label(fl, text='輸出格式:'))
     for f_ in ALL_FORMATS:
         fl.add(ttk.Checkbutton(fl, text=FORMAT_LABELS[f_], variable=FV[f_]))
+
+    for lb in wraps:
+        wrap_to_master(lb)
 
     bar = Flow(run_area, padx=3)
     bar.pack(fill='x', pady=(2, 4))
@@ -2901,7 +3546,7 @@ def launch_gui():
     ttk.Label(bottom, text='執行紀錄', style='Muted.TLabel').pack(anchor='w', pady=(4, 2))
     of = ttk.Frame(bottom)
     of.pack(fill='both', expand=True)
-    out_txt = tk.Text(of, wrap='char', height=8, borderwidth=0, highlightthickness=1, padx=8, pady=6,
+    out_txt = tk.Text(of, wrap='char', height=5, borderwidth=0, highlightthickness=1, padx=8, pady=6,
                       font=F['text'])
     osb = ttk.Scrollbar(of, command=out_txt.yview)
     out_txt.configure(yscrollcommand=osb.set)
@@ -2993,7 +3638,7 @@ def launch_gui():
 
     # ---------- 分頁切換: 說明頁時隱藏設定與執行紀錄 ----------
     def on_tab(_e=None):
-        is_help = nb.index(nb.select()) == 2
+        is_help = nb.index(nb.select()) == HELP_TAB
         scroll['fill'] = is_help
         if is_help:
             work.pack_forget()
@@ -3030,7 +3675,8 @@ def launch_gui():
             exclude=[x.strip() for x in V['exclude'].get().split(',') if x.strip()],
             max_lines=num('max_lines', 0), max_events=num('max_events', 2_000_000),
             die_process=V['die'].get().strip() or 'auto', listener=V['listener'].get().strip() or 'auto',
-            write_events_csv=V['events'].get(), charts=V['charts'].get(), formats=fmts)
+            write_events_csv=V['events'].get(), charts=V['charts'].get(), formats=fmts,
+            rules=load_rules(V['rules'].get()))
 
     def worker(mode, args):
         cancel = state['cancel']
@@ -3042,6 +3688,10 @@ def launch_gui():
                 path, out, opt = args
                 R, files = run_single(path, out, opt, prog, cancel)
                 q.put(('done', files, R.summary))
+            elif mode == 'trend':
+                paths, out, opt, th = args
+                _, _, files = run_trend(paths, out, opt, th, prog, cancel)
+                q.put(('done', files, files['summary']))
             else:
                 a, b, out, oa, ob, la, lb = args
                 A, B, C, files = run_compare(a, b, out, oa, ob, la, lb, prog, cancel)
@@ -3099,17 +3749,30 @@ def launch_gui():
 
     def start():
         idx = nb.index(nb.select())
-        if idx == 2:
+        if idx == HELP_TAB:
             nb.select(0)
             return
-        compare_mode = idx == 1
+        compare_mode, trend_mode = idx == 1, idx == TREND_TAB
         try:
             a = V['a'].get().strip()
-            if not a or not os.path.isfile(a):
+            if not trend_mode and (not a or not os.path.isfile(a)):
                 raise ValueError('請選擇 Log' + (' A' if compare_mode else ''))
             out = V['out'].get().strip() or 'log_analysis'
             opt = read_opt('')
-            if compare_mode:
+            if trend_mode:
+                paths = list(trend_list.get(0, 'end'))
+                if len(paths) < 2:
+                    raise ValueError('請加入至少 2 份 log')
+                try:
+                    th = float(V['threshold'].get().replace('%', '').strip())
+                except ValueError:
+                    raise ValueError('「週期差幾 % 以上要標記」要填數字')
+                if not 0 < th < float('inf'):
+                    raise ValueError('「週期差幾 % 以上要標記」要大於 0')
+                opt.since = opt.until = None       # 時間範圍欄位屬於另外兩個分頁，趨勢看整份
+                args, mode = (paths, out, opt, th), 'trend'
+                log(f'開始分析 {len(paths)} 份 log 的趨勢')
+            elif compare_mode:
                 b = V['b'].get().strip()
                 if not b or not os.path.isfile(b):
                     raise ValueError('請選擇 Log B')
@@ -3156,7 +3819,7 @@ def launch_gui():
 
     def persist():
         save_settings({'theme': theme['mode'], 'zoom': zoom['v'], 'out': V['out'].get(),
-                       'die': V['die'].get(), 'listener': V['listener'].get(), 'events': V['events'].get(),
+                       'die': V['die'].get(), 'listener': V['listener'].get(), 'rules': V['rules'].get(), 'events': V['events'].get(),
                        'formats': [f_ for f_ in ALL_FORMATS if FV[f_].get()],
                        'geometry': root.geometry()})
 
@@ -3195,7 +3858,8 @@ def launch_gui():
     apply_theme(force=True)
     render_help(HELP_MD)
     log(f'Process Log Analyzer v{__version__}', 'ok')
-    log('「單一分析」分析一份 log；「比對兩份 Log」比較兩份或同一份的兩個時間段；「說明」有完整使用說明。', 'muted')
+    log('「單一分析」分析一份 log；「比對兩份 Log」比較兩份或同一份的兩個時間段；'
+        '「多份趨勢」看很多份的變化；「說明」有完整使用說明。', 'muted')
     log('Ctrl + 加號 / 減號 / 滾輪 可縮放字體，Ctrl+0 還原。', 'muted')
     threading.Thread(target=os_theme_watcher, daemon=True).start()
     root.after(100, poll)
@@ -3205,7 +3869,7 @@ def launch_gui():
         try:
             h = paned.winfo_height()
             if h > 200:
-                paned.sashpos(0, max(150, h - max(130, int(h * 0.25))))
+                paned.sashpos(0, max(150, h - max(120, int(h * 0.16))))
         except Exception:
             pass
     root.after(400, init_sash)
@@ -3231,6 +3895,8 @@ def _add_common(p):
     p.add_argument('--listener', default='auto',
                    help='Prober/Tester 握手用的 listener subprocess 名稱。'
                         '預設 auto = 自動選最常緊接在 Send Answer 之後啟動的 subprocess')
+    p.add_argument('--rules', default='', help='自訂規則檔 (JSON): 時間組成分類、警示、正常的 FAILED、門檻。'
+                                               '範例見 examples/rules_example.json')
     p.add_argument('--max-lines', type=int, default=0, help='最多讀幾行原始 log, 從檔案開頭算 (0=不限)')
     p.add_argument('--max-events', type=int, default=2_000_000,
                    help='壓縮後的事件數上限, 保護記憶體 (預設 2000000; 有 psutil 會依可用記憶體自動下修)')
@@ -3245,7 +3911,7 @@ def _opt_from(a, since=None, until=None):
                    exclude=[x for x in a.exclude.split(',') if x.strip()],
                    max_lines=a.max_lines, max_events=a.max_events, die_process=a.die_process,
                    listener=a.listener, write_events_csv=not getattr(a, 'no_events_csv', True),
-                   charts=not a.no_charts, top=a.top,
+                   charts=not a.no_charts, top=a.top, rules=load_rules(a.rules),
                    formats=parse_formats(a.formats))
 
 
@@ -3260,11 +3926,11 @@ def main(argv=None):
     argv = list(sys.argv[1:] if argv is None else argv)
     if not argv or argv[0] == 'gui' or argv[0] == '--gui':
         return launch_gui()
-    if argv[0] not in ('analyze', 'compare', '-h', '--help', '--version'):
+    if argv[0] not in ('analyze', 'compare', 'trend', '-h', '--help', '--version'):
         if os.path.isfile(argv[0]):
             argv = ['analyze'] + argv     # 相容 v0.1: python process_log_analyzer.py file.log
         elif not argv[0].startswith('-'):
-            print(f'錯誤: 找不到檔案「{argv[0]}」，也不是子命令 (analyze / compare / gui)。'
+            print(f'錯誤: 找不到檔案「{argv[0]}」，也不是子命令 (analyze / compare / trend / gui)。'
                   f'用 -h 看用法。', file=sys.stderr)
             return 1
 
@@ -3290,6 +3956,12 @@ def main(argv=None):
     p2.add_argument('--since-b', help='B 的開始時間')
     p2.add_argument('--until-b', help='B 的結束時間')
     _add_common(p2)
+    p3 = sub.add_parser('trend', help='多份 log 依時間排成趨勢，找出哪一份變慢')
+    p3.add_argument('logs', nargs='+', help='兩份以上的 log、資料夾 (讀裡面第一層的 .log/.txt/.gz)、萬用字元，'
+                                            '或以前 analyze 輸出的 report_summary.json')
+    p3.add_argument('--threshold', type=float, default=10.0,
+                    help='Die 週期中位數和其他份差幾 %% 以上要標記 (預設 10)')
+    _add_common(p3)
     sub.add_parser('gui', help='開圖形介面')
     a = ap.parse_args(argv)
 
@@ -3313,13 +3985,17 @@ def main(argv=None):
                                          a.label_a, a.label_b, _cli_progress)
             print('\n'.join('• ' + s for s in files['summary']))
             print('\n輸出:\n  ' + '\n  '.join(str(v) for k, v in files.items() if k != 'summary'))
+        elif a.cmd == 'trend':
+            _, _, files = run_trend(a.logs, a.out, _opt_from(a), a.threshold, _cli_progress)
+            print('\n'.join('• ' + s for s in files['summary']))
+            print('\n輸出:\n  ' + '\n  '.join(str(v) for k, v in files.items() if k != 'summary'))
         else:
             ap.print_help()
             return 1
     except MemoryError as e:
         print(f'\n記憶體不足: {e}', file=sys.stderr)
         return 2
-    except (ValueError, FileNotFoundError) as e:
+    except (ValueError, OSError) as e:       # OSError: 找不到檔案、沒有寫入權限、磁碟滿…
         print(f'\n錯誤: {e}', file=sys.stderr)
         return 1
     return 0

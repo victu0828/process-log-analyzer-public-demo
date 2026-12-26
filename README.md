@@ -3,7 +3,7 @@ English | [繁體中文](README.zh-TW.md)
 # Process Log Analyzer
 
 ![Python 3.8+](https://img.shields.io/badge/python-3.8%2B-blue)
-![Version 0.2.4](https://img.shields.io/badge/version-0.2.4-informational)
+![Version 0.3.0](https://img.shields.io/badge/version-0.3.0-informational)
 ![License: MIT](https://img.shields.io/badge/license-MIT-green)
 
 A single-file Python tool (GUI + CLI) that turns the process log of an automated test/prober tool into cycle-time breakdowns, wait analysis, anomaly lists, and A/B comparisons.
@@ -14,6 +14,7 @@ Such logs are hard to read by eye: several background processes write at the sam
 - Which step or subprocess costs the most time, and which single execution was unusually slow?
 - After a hardware or recipe change, did the tool get faster or slower, and in which step?
 - Of the thousands of `FAILED` lines, which few are worth a look?
+- Across many wafers, which one was slow, and is the tool drifting?
 
 The tool only reads log files. It does not connect to any equipment and never modifies the input.
 
@@ -36,6 +37,7 @@ python process_log_analyzer.py analyze examples/sample_process.log -o out --form
 - [Input format](#input-format)
 - [Installation](#installation)
 - [Usage](#usage)
+- [Custom rules](#custom-rules)
 - [How the analysis works](#how-the-analysis-works)
 - [Outputs](#outputs)
 - [Performance and large files](#performance-and-large-files)
@@ -58,12 +60,19 @@ All screenshots were made from the synthetic sample log.
 | --- | --- |
 | ![Per-die cycle-time breakdown chart](docs/screenshots/report_die_breakdown.png) | ![A vs B step comparison chart](docs/screenshots/compare_steps.png) |
 
+| Die cycle trend over several logs | Die cycle by wafer position |
+| --- | --- |
+| ![Die cycle trend chart](docs/screenshots/trend_cycle.png) | ![Wafer map of die cycle time](docs/screenshots/report_die_map.png) |
+
 ## Key features
 
-- **GUI and CLI in one file.** Run it without arguments for the tkinter GUI, or use the `analyze` and `compare` subcommands in scripts.
+- **GUI and CLI in one file.** Run it without arguments for the tkinter GUI, or use the `analyze`, `compare` and `trend` subcommands in scripts.
 - **Single analysis.** Step durations, polling blocks, subprocess waits, prober/tester handshake waits, per-die cycle time and its composition, slow-step outliers, alerts, and a `FAILED` classification.
 - **Zero configuration.** The die process and the handshake listener are detected automatically from the log itself, and both can be overridden.
 - **A/B comparison.** Compare two logs, or two time windows of the same log (for example before and after a maintenance action). Each side has its own time range and label.
+- **Trend over many logs.** Order any number of logs by time, flag the ones whose die cycle differs from the rest together with the step responsible, and warn about slow drift. Previously saved `report_summary.json` files can be used instead of the raw logs.
+- **Wafer map.** Die cycle time by XY position, to see whether slow dies cluster.
+- **Custom rules.** A JSON file adds categories, alerts, known-normal `FAILED` lines and thresholds for recipes with other naming, without editing the code.
 - **Six output formats.** `html`, `pdf`, `xlsx`, `md`, `json`, `png`, freely combined. The default is `html,xlsx`.
 - **Light and dark themes.** The GUI follows the OS setting on Windows, macOS, and Linux, or can be fixed to light or dark. The HTML report follows the browser/OS setting and has a manual toggle plus a print layout.
 - **Font zoom and responsive layout.** `Ctrl` + `+` / `-` / mouse wheel to zoom, `Ctrl+0` to reset. High-DPI aware. Checkboxes and buttons wrap when the window gets narrow, and the divider between the settings and message areas can be dragged.
@@ -120,7 +129,7 @@ There is no package to install. Copy `process_log_analyzer.py` anywhere and run 
 python process_log_analyzer.py
 ```
 
-1. Pick the **single analysis** tab or the **compare two logs** tab.
+1. Pick the **single analysis**, **compare two logs**, or **trend** tab. The trend tab takes a list of files or a folder instead of steps 2 and 3.
 2. Browse to the log file (or to Log A and Log B, which may be the same file).
 3. Optionally fill in a time range. Empty means the whole file.
 4. Check the output folder and the output formats in the settings area.
@@ -153,11 +162,20 @@ python process_log_analyzer.py compare tool.log tool.log -o cmp \
     --since-a 12:15 --until-a 13:00 --label-a early \
     --since-b 13:30 --until-b 14:30 --label-b late
 
+# Trend over every log in a folder, flag differences of 5% or more
+python process_log_analyzer.py trend logs/ -o trend --threshold 5
+
+# Trend from previously saved JSON summaries, without the raw logs
+python process_log_analyzer.py trend history/*/report_summary.json -o trend
+
+# Apply custom rules
+python process_log_analyzer.py analyze tool.log -o out --rules my_rules.json
+
 # Legacy form, same as "analyze"
 python process_log_analyzer.py tool.log
 ```
 
-Other entry points: `gui`, `--gui` or no arguments open the GUI, `--version` prints the version, and `analyze -h` / `compare -h` list every option with a description. `--formats` also accepts the aliases `excel`, `markdown`, `htm` and `images`. A mistyped file name in the legacy form is reported as "file not found".
+Other entry points: `gui`, `--gui` or no arguments open the GUI, `--version` prints the version, and `analyze -h` / `compare -h` / `trend -h` list every option with a description. `--formats` also accepts the aliases `excel`, `markdown`, `htm` and `images`. A mistyped file name in the legacy form is reported as "file not found".
 
 | Option | Default | Meaning |
 | --- | --- | --- |
@@ -170,6 +188,8 @@ Other entry points: `gui`, `--gui` or no arguments open the GUI, `--version` pri
 | `--exclude` | none | Drop processes whose name contains one of these substrings. Applied after `--include` |
 | `--die-process` | `auto` | Process that measures each die. `auto` picks the process that sends the most `BIN` answers; otherwise give the exact, case-sensitive name |
 | `--listener` | `auto` | Subprocess used to wait for the prober/tester. `auto` picks the subprocess most often started right after a `Send Answer` (at least 3 times) |
+| `--rules` | none | JSON file with [custom rules](#custom-rules) |
+| `--threshold` | `10` | Percent difference in median die cycle that gets a log flagged (`trend` only) |
 | `--max-lines` | `0` (unlimited) | Read only the first N raw lines of the file |
 | `--max-events` | `2000000` | Cap on the number of events kept after collapsing |
 | `--no-collapse` | off | Do not collapse repeated polling lines |
@@ -188,6 +208,32 @@ Time values accept:
 Both ends are inclusive. If both values are times of day and the end is earlier than the start (`23:00` to `01:00`), the end is taken as the next day.
 
 In `compare`, every setting except the time range and the label applies to both sides.
+
+## Custom rules
+
+The built-in categories and alerts match English keywords. If your recipe uses other names, pass a JSON file with `--rules` (or the rules field in the GUI). Every section is optional:
+
+```json
+{
+  "categories": [
+    {"name": "Contact (Z axis)", "step": "^\\(Z_TABLE"}
+  ],
+  "alerts": [
+    {"name": "Needle cleaning", "pattern": "Starting Process: Clean Needles"}
+  ],
+  "normal_failed": ["Message Open Time"],
+  "thresholds": {"slow_die_ratio": 1.2, "outlier_factor": 5, "outlier_min_s": 10}
+}
+```
+
+| Key | Effect |
+| --- | --- |
+| `categories` | Categories for the die composition. `step` matches the step name, `msg` the message; if both are given, both must match. Checked before the built-in rules, first match wins |
+| `alerts` | Extra alerts. `pattern` matches the message |
+| `normal_failed` | `FAILED` lines whose step name or message contains one of these are treated as normal instead of "to check" |
+| `thresholds` | Slow-die ratio (default 1.3), slow-step factor (default 5) and minimum seconds (default 10) |
+
+`step`, `msg` and `pattern` are case-insensitive regular expressions. Keys starting with `_` are comments. Errors stop the run and name the faulty entry. [`examples/rules_example.json`](examples/rules_example.json) is a starting point.
 
 ## How the analysis works
 
@@ -266,6 +312,8 @@ The tool and the prober/tester exchange commands over Ethernet. After a process 
 - **Slow dies.** Dies whose cycle exceeds 1.3 times the steady-state median are flagged. The summary lists the five slowest, each with the steps over 60 s that explain it (handshake waits excluded).
 - **Per-die step contribution.** "How many seconds does this step add to one die, on average", summed over repeats within a die. It uses **complete, steady-state dies only**: a first die would inflate the average, a partial die would deflate it. The result does not depend on window length or die count, which is what makes two logs directly subtractable.
 
+- **Wafer map.** The `XY a b` answers of the die process give the position. Each cell shows the steady-state cycle at that position (median if measured more than once). The axes list only coordinates that occur in the log, and Y increases downwards, so the orientation may differ from the prober display.
+
 ### 8. Slow-step outliers
 
 Goal: find a step that is normally fast and was slow once. Each execution is compared with the median of the **other** executions of the same step in the same process (leave-one-out), so with only two or three samples the outlier cannot contaminate its own baseline. An execution is reported when both hold:
@@ -312,6 +360,14 @@ The two bases have different units, so `delta_s` should not be ranked across the
 
 Per-execution medians are compared as well (`delta_median_s`, `median_ratio`). A large `delta_s` with an unchanged median means the step ran more often, not that each execution got slower. Metric rows (`metric`: die count, steady-state cycle median, category seconds, alert counts, and so on) are listed side by side with `diff` and `change_pct`. The die composition sheet uses `category`, `A_median_s`, `B_median_s`, `diff_s`.
 
+### 11. Trend report
+
+Each log is analysed on its own, then the logs are ordered by start time.
+
+- **Flags.** The median die cycle of a log is compared with the median of the **other** logs (leave-one-out). A difference of at least `--threshold` percent is flagged, with the step whose per-die seconds changed the most. At least three logs with die cycles are needed; with two there is no telling which one is off.
+- **Drift.** With five or more logs, the median of all pairwise slopes (Theil-Sen) shows whether the cycle keeps moving in one direction. A warning needs at least 80% of the pairs to agree and a total change of half the threshold, so one slow log does not trigger it.
+- **Unreadable files** are skipped and named in the summary.
+
 ## Outputs
 
 Only the selected formats are written.
@@ -343,6 +399,10 @@ Main sheets of `analysis.xlsx` (sheet names are in Traditional Chinese; empty ta
 
 `compare.xlsx` holds the metric, step, process, subprocess-wait, handshake, die-composition, and alert comparisons, plus the slow-step outliers of both sides.
 
+`trend` writes the same formats under the name `trend_report` (for example `trend_report.html`), and `trend.xlsx` with an overview, die composition, die steps, and all metrics per log.
+
+If an old report cannot be overwritten because another program has it open (common with Excel on Windows), the new one is saved under a name with a timestamp.
+
 ## Performance and large files
 
 - **Streaming.** The file is read line by line and never loaded whole. `.gz` files are read directly.
@@ -359,7 +419,7 @@ If memory runs out, try in this order: set a time range, filter processes, drop 
 
 ## Limitations
 
-- **Keyword and recipe-naming dependence.** The category breakdown, handshake pairing, subprocess detection, alerts, and `FAILED` classification all match English keywords in step names and messages, written for one family of recipes. With other naming, items fall into "other" or "to check". The durations stay correct; only the grouping degrades.
+- **Keyword and recipe-naming dependence.** The category breakdown, handshake pairing, subprocess detection, alerts, and `FAILED` classification all match English keywords in step names and messages, written for one family of recipes. With other naming, items fall into "other" or "to check". The durations stay correct; only the grouping degrades. [Custom rules](#custom-rules) can extend categories, alerts, and the normal-`FAILED` list, but not the handshake and subprocess keywords.
 - **Die detection needs `BIN` answers.** No `BIN` answer, or a wrong manual `--die-process`, means no die cycles. Auto-detection picks the process with the most `BIN` answers, which is checked in the summary. If the die process is restarted for every die, steady-state exclusion and the per-die basis stop being meaningful.
 - **Step names are labels.** Statistics group by step name. A step named after one delay value but configured with another is grouped under its name.
 - **Millisecond resolution.** Steps that take a few milliseconds have a large relative error. Trust their totals, not single values.
@@ -380,15 +440,16 @@ If memory runs out, try in this order: set a time range, filter processes, drop 
 python -m unittest discover -s tests -v
 ```
 
-19 tests run against logs generated by `examples/make_sample_log.py`. They check, among other things, that a 1000 ms delay step measures 1.00 s, that polling lines collapse, that the die process and listener are auto-detected, that a stalled axis move is flagged, that D/M/Y dates and `.gz` input work, that a log split by a one-day gap becomes two sessions, that a log stretched by 10% compares as exactly +10%, and that every output format is written. Only the standard library `unittest` is needed.
+34 tests run against logs generated by `examples/make_sample_log.py`. They check, among other things, that a 1000 ms delay step measures 1.00 s, that polling lines collapse, that the die process and listener are auto-detected, that a stalled axis move is flagged, that D/M/Y dates and `.gz` input work, that a log split by a one-day gap becomes two sessions, that a log stretched by 10% compares as exactly +10%, that a slow log and a slow drift are found in a trend, that faulty rules files are rejected, and that every output format is written. Only the standard library `unittest` is needed.
 
 ## Project structure
 
 ```
 .
-├── process_log_analyzer.py   # the whole tool: parser, analysis, compare, reports, GUI, CLI
+├── process_log_analyzer.py   # the whole tool: parser, analysis, compare, trend, reports, GUI, CLI
 ├── examples/
 │   ├── make_sample_log.py    # generator for the synthetic sample log
+│   ├── rules_example.json    # example custom rules for the sample log
 │   └── sample_process.log    # synthetic sample (made-up recipe, 40 dies)
 ├── tests/
 │   └── test_analyzer.py      # unittest suite, synthetic data only

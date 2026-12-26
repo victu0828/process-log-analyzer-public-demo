@@ -16,6 +16,9 @@ report*.md
 *_summary.json
 analysis.xlsx
 compare.xlsx
+trend.xlsx
+compare_report*
+trend_report*
 events.csv
 
 # GUI 個人設定 / GUI user settings

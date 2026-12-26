@@ -5,9 +5,9 @@
 ![Python 3.8+](https://img.shields.io/badge/python-3.8%2B-blue)
 ![License: MIT](https://img.shields.io/badge/license-MIT-green)
 
-版本 0.2.4。單一檔案的 Python 工具，有 GUI 也有命令列。
+版本 0.3.0。單一檔案的 Python 工具，有 GUI 也有命令列。
 
-自動化測試 / 探針機台的 process log 很難直接讀：好幾個背景流程同時執行、交錯寫入，其中一大半是每幾毫秒一行的輪詢紀錄，還有成千上萬行其實不是錯誤的 `FAILED`。這支工具把這種 log 整理成四樣東西：每顆 die 的週期時間拆解、等待分析（等 subprocess、等 Prober/Tester）、異常偵測（特別慢的步驟、警示、需要檢查的 FAILED），以及兩份 log 或同一份 log 兩個時間段的 A/B 比對。
+自動化測試 / 探針機台的 process log 很難直接讀：好幾個背景流程同時執行、交錯寫入，其中一大半是每幾毫秒一行的輪詢紀錄，還有成千上萬行其實不是錯誤的 `FAILED`。這支工具把這種 log 整理成四樣東西：每顆 die 的週期時間拆解、等待分析（等 subprocess、等 Prober/Tester）、異常偵測（特別慢的步驟、警示、需要檢查的 FAILED），以及兩份 log 或同一份 log 兩個時間段的 A/B 比對。累積了很多份 log 時，可以排成趨勢，找出哪一份變慢。
 
 它只讀 log，不連機台，也不會改動原始檔。
 
@@ -28,6 +28,7 @@ python process_log_analyzer.py analyze examples/sample_process.log -o out --form
 - [輸入格式](#輸入格式)
 - [安裝與執行](#安裝與執行)
 - [命令列用法](#命令列用法)
+- [自訂規則檔](#自訂規則檔)
 - [分析原理](#分析原理)
 - [輸出](#輸出)
 - [效能與大檔](#效能與大檔)
@@ -58,18 +59,29 @@ A vs B 步驟比對圖：
 
 ![A vs B 步驟比對圖](docs/screenshots/compare_steps.png)
 
+多份 log 的 Die 週期趨勢：
+
+![多份 log 的 Die 週期趨勢](docs/screenshots/trend_cycle.png)
+
+晶圓座標圖：
+
+![晶圓座標圖](docs/screenshots/report_die_map.png)
+
 ## 主要功能
 
 **兩種操作方式**
 
-- GUI（tkinter）：單一分析、比對兩份 Log、說明三個分頁，有進度列與取消鈕，完成後可直接開啟報告或輸出資料夾。
-- 命令列：`analyze` 與 `compare` 兩個子命令，適合批次處理或排程。
+- GUI（tkinter）：單一分析、比對兩份 Log、多份趨勢、說明四個分頁，有進度列與取消鈕，完成後可直接開啟報告或輸出資料夾。
+- 命令列：`analyze`、`compare`、`trend` 三個子命令，適合批次處理或排程。
 
-**兩種分析**
+**三種分析**
 
 - 單一分析：步驟耗時統計、輪詢等待區塊、subprocess 等待、Prober/Tester 握手等待、每顆 die 的週期與時間組成、異常慢的步驟、警示事件、FAILED 分類。
 - 不用設定：Die 流程與握手 listener 會從 log 自動偵測，也可以手動指定。
 - 比對：指標、步驟、流程、subprocess 等待、握手等待、die 時間組成、警示都並排比較。A、B 可以是兩個檔，也可以是同一個檔的兩個時間段（例如改參數前後）。
+- 趨勢：很多份 log 依時間排列，標出 Die 週期和其他份差很多的那幾份與主要原因，也會提醒每份只慢一點但持續變慢的情況。可以直接讀以前輸出的 `report_summary.json`。
+- 晶圓座標圖：每個 XY 位置的 Die 週期，看慢的 die 是否集中在某一區。
+- 自訂規則檔：recipe 命名不同時，用 JSON 補充分類、警示與門檻，不用改程式。
 
 **輸出格式**
 
@@ -138,6 +150,7 @@ python process_log_analyzer.py                              # 開 GUI
 python process_log_analyzer.py gui                          # 同上
 python process_log_analyzer.py analyze LOG [選項]            # 單一分析
 python process_log_analyzer.py compare LOG_A LOG_B [選項]    # 比對
+python process_log_analyzer.py trend LOG... [選項]           # 多份 log 的趨勢
 python process_log_analyzer.py analyze -h                   # 看全部選項
 python process_log_analyzer.py --version
 ```
@@ -161,6 +174,15 @@ python process_log_analyzer.py compare before.log after.log -o cmp --label-a 調
 
 # 同一份 log 比對兩個時間段
 python process_log_analyzer.py compare sample.log sample.log -o cmp --since-a 09:00 --until-a 10:00 --label-a 前段 --since-b 10:30 --until-b 11:30 --label-b 後段
+
+# 資料夾裡所有 log 的趨勢，差 5% 以上就標記
+python process_log_analyzer.py trend logs/ -o trend --threshold 5
+
+# 用以前輸出的 JSON 摘要做趨勢，不用重讀原始 log
+python process_log_analyzer.py trend history/*/report_summary.json -o trend
+
+# 套用自訂規則
+python process_log_analyzer.py analyze sample.log -o out --rules my_rules.json
 ```
 
 ### 選項
@@ -176,6 +198,8 @@ python process_log_analyzer.py compare sample.log sample.log -o cmp --since-a 09
 | `--exclude` | 排除這些流程，規則同上。先套 `--include` 再扣掉 `--exclude` | 無 |
 | `--die-process` | Die 流程名稱。`auto` 會自動選送出 `BIN` 回覆最多的流程；手動指定時要填完整名稱，大小寫要一致 | `auto` |
 | `--listener` | 握手用的 listener subprocess。`auto` 會自動選最常緊接在 Send Answer 之後啟動的 subprocess（至少 3 次） | `auto` |
+| `--rules` | 自訂規則檔 (JSON)，見[自訂規則檔](#自訂規則檔) | 無 |
+| `--threshold` | Die 週期中位數和其他份差幾 % 以上要標記（`trend` 用） | `10` |
 | `--max-lines` | 最多讀幾行原始 log，從檔案第一行算起。0 為不限 | `0` |
 | `--max-events` | 壓縮後的事件數上限，用來保護記憶體 | `2000000` |
 | `--no-collapse` | 不壓縮連續重複的輪詢行 | 壓縮 |
@@ -200,6 +224,32 @@ python process_log_analyzer.py sample.log
 ```
 
 檔名打錯時會直接提示找不到檔案。`--formats` 也接受別名 `excel`、`markdown`、`htm`、`images`；`gui` 或 `--gui` 等同不帶參數。
+
+## 自訂規則檔
+
+內建的分類與警示靠英文關鍵字判斷，recipe 命名不同時可能不準。用 `--rules`（GUI 是「自訂規則檔」欄位）給一個 JSON 檔補充，四個部分都可以省略：
+
+```json
+{
+  "categories": [
+    {"name": "接觸 (Z 軸)", "step": "^\\(Z_TABLE"}
+  ],
+  "alerts": [
+    {"name": "清針", "pattern": "Starting Process: Clean Needles"}
+  ],
+  "normal_failed": ["Message Open Time"],
+  "thresholds": {"slow_die_ratio": 1.2, "outlier_factor": 5, "outlier_min_s": 10}
+}
+```
+
+| 欄位 | 作用 |
+| --- | --- |
+| `categories` | die 時間組成的分類。`step` 比對步驟名、`msg` 比對訊息，都寫就要同時符合。在內建規則之前判斷 |
+| `alerts` | 額外的警示，`pattern` 比對訊息 |
+| `normal_failed` | 步驟名或訊息含這些字的 FAILED 視為正常，不列入「需檢查」 |
+| `thresholds` | 慢的 die 倍數（預設 1.3）、異常慢步驟的倍數（預設 5）與最少秒數（預設 10） |
+
+`step`、`msg`、`pattern` 是不分大小寫的正規表示式。`_` 開頭的欄位當成註解。內容有錯時會停下來並指出是哪一條。可以從 [`examples/rules_example.json`](examples/rules_example.json) 改起。
 
 ## 分析原理
 
@@ -257,6 +307,8 @@ log 的每一行是在步驟**完成時**寫入的，所以：
 - **每顆 die 的步驟貢獻**：某個步驟在一顆 die 裡平均總共佔幾秒。只用**完整而且是穩定狀態**的 die 計算，所以數字不受時間窗長短與 die 數多寡影響，兩份 log 可以直接相減。
 - **慢的 die**：週期超過穩定狀態中位數 1.3 倍的 die，摘要會列出最慢的 5 顆，並附上該顆裡超過 60 秒的步驟。
 
+- **晶圓座標圖**：用 Die 流程送出的 `XY a b` 回覆當座標，畫出每個位置的週期。座標軸只列出現過的值，Y 往下增加，方向可能和機台畫面不同。
+
 ### 異常慢的步驟
 
 目的是找出「同一個步驟平常很快，這一次特別慢」。
@@ -299,6 +351,14 @@ log 的每一行是在步驟**完成時**寫入的，所以：
 - 同時列出單次耗時的中位數（`delta_median_s`、`median_ratio`）。`delta_s` 很大但中位數沒變，代表是次數變多，不是單次變慢。
 - 指標比對的欄位是 `metric`、A、B、`diff`、`change_pct`；Die 組成比對是 `category`、`A_median_s`、`B_median_s`、`diff_s`。
 
+### 趨勢報告
+
+每份 log 各自分析後，依開始時間排列。
+
+- **偏慢 / 偏快**：Die 週期中位數和**其他份**的中位數比（把自己拿掉），差距達到 `--threshold` 就標記，並列出每顆 die 平均秒數差最多的步驟。有 Die 週期的 log 至少要 3 份才會標記。
+- **持續變慢 / 變快**：5 份以上時，另外用兩兩斜率的中位數（Theil-Sen）檢查。至少八成的兩兩比較方向一致，而且總變化達到門檻的一半才提醒，單獨一份特別慢不會觸發。
+- 分析不了的檔案會跳過，並寫在摘要。
+
 ## 輸出
 
 只會產生有選的格式。
@@ -322,12 +382,16 @@ log 的每一行是在步驟**完成時**寫入的，所以：
 - `最慢單一步驟`、`輪詢等待區塊`。
 - `subprocess等待`、`subprocess明細`。
 - `Prober握手統計`、`Prober握手明細`、`收到的指令`。
-- `Die週期`、`Die長步驟統計`、`Die內步驟平均`、`ProfileScan結果`。
+- `Die週期`、`Die座標週期`、`Die長步驟統計`、`Die內步驟平均`、`ProfileScan結果`。
 - `異常慢步驟`、`警示`、`FAILED分類`。
 - `機台計時KPI`、`SaveData全部`：機台自己存下來的值，可以和本工具算出來的數字對照。
 - `全域空檔`：連續 30 秒以上沒有任何紀錄的地方。
 
 `compare.xlsx` 的工作表：`指標比對`、`步驟比對`、`流程比對`、`subprocess比對`、`握手比對`、`Die組成比對`、`警示比對`、`異常慢步驟`。
+
+`trend` 的檔名開頭是 `trend_report`（例如 `trend_report.html`），Excel 是 `trend.xlsx`：`趨勢總表`、`Die組成趨勢`、`Die步驟趨勢`、`指標趨勢`。
+
+舊報告正被其他程式開著而無法覆寫時（Windows 上用 Excel 開著很常見），會改存成加上日期時間的新檔名。
 
 沒有資料的工作表不會出現。
 
@@ -346,7 +410,7 @@ log 的每一行是在步驟**完成時**寫入的，所以：
 
 ## 限制
 
-- **依賴步驟命名與關鍵字**：時間組成分類、握手、subprocess 配對、警示、FAILED 分類都靠步驟名與訊息裡的英文關鍵字，規則寫死在程式裡，是照特定的 recipe 命名習慣寫的。命名不同時，耗時數字仍然正確，但歸類可能落到「其他」或「需檢查」。
+- **依賴步驟命名與關鍵字**：時間組成分類、握手、subprocess 配對、警示、FAILED 分類都靠步驟名與訊息裡的英文關鍵字，內建規則是照特定的 recipe 命名習慣寫的。命名不同時，耗時數字仍然正確，但歸類可能落到「其他」或「需檢查」。分類、警示、正常的 FAILED 可以用[自訂規則檔](#自訂規則檔)補充，握手與 subprocess 的關鍵字目前不能改。
 - **Die 的判斷靠 BIN 回覆**：recipe 不送 BIN，或手動指定的 Die 流程名稱填錯，就沒有 Die 週期。自動偵測選的是送出 BIN 最多的流程，摘要第一段會寫出來，請確認。如果 Die 流程是每顆 die 重新啟動一次的寫法，每顆都會被當成第一顆，穩定狀態的排除會失效，摘要會提醒。
 - **步驟名只是標籤**：統計以步驟名分組。名稱寫 500 ms、實際等 1000 ms 的步驟，會和真正 500 ms 的混在同一組。
 - **時間解析度只到毫秒**：耗時幾毫秒的步驟誤差比例大，適合看總量，不適合看單次。
@@ -361,7 +425,7 @@ log 的每一行是在步驟**完成時**寫入的，所以：
 python -m unittest discover -s tests -v
 ```
 
-19 個測試，全部用 `examples/make_sample_log.py` 產生的虛構 log。內容包括：1000 ms 延遲步驟要算出 1.00 秒、輪詢行要被壓縮、Die 流程與 listener 要能自動偵測、卡住的軸移動要被抓出來、日/月/年日期與 `.gz` 要能讀、中間隔一天的 log 要切成兩個 session、時間拉長 10% 的 log 比對結果要剛好是 +10%、每種輸出格式都要寫得出來。只需要標準函式庫的 `unittest`。
+34 個測試，全部用 `examples/make_sample_log.py` 產生的虛構 log。內容包括：1000 ms 延遲步驟要算出 1.00 秒、輪詢行要被壓縮、Die 流程與 listener 要能自動偵測、卡住的軸移動要被抓出來、日/月/年日期與 `.gz` 要能讀、中間隔一天的 log 要切成兩個 session、時間拉長 10% 的 log 比對結果要剛好是 +10%、趨勢要抓得到特別慢的一份與持續變慢、寫錯的規則檔要被擋下來、每種輸出格式都要寫得出來。只需要標準函式庫的 `unittest`。
 
 ## 專案結構
 
@@ -370,6 +434,7 @@ python -m unittest discover -s tests -v
 ├── process_log_analyzer.py   # 工具本體：解析、分析、比對、報告、GUI、命令列
 ├── examples/
 │   ├── make_sample_log.py    # 產生虛構範例 log 的程式
+│   ├── rules_example.json    # 自訂規則檔範例，配合範例 log
 │   └── sample_process.log    # 虛構範例 log（編造的 recipe、40 顆 die）
 ├── tests/
 │   └── test_analyzer.py      # unittest 測試，只用虛構資料
@@ -383,7 +448,7 @@ python -m unittest discover -s tests -v
     └── screenshots/          # README 用的截圖
 ```
 
-`process_log_analyzer.py` 內部依序分成七節：串流解析、分析、整體流程、比對、圖表與報告、GUI、命令列。
+`process_log_analyzer.py` 內部依序分成幾節：串流解析、分析、整體流程、比對、趨勢、圖表與報告、GUI、命令列。
 
 ## 隱私
 

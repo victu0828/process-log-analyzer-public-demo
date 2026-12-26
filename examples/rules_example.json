@@ -1,0 +1,18 @@
+{
+  "_說明": "自訂規則範例，配合 examples/sample_process.log。底線開頭的欄位是註解，程式會忽略。",
+  "categories": [
+    {"name": "接觸 (Z 軸)", "step": "^\\(Z_TABLE"},
+    {"name": "清針後穩定", "step": "Delay: 60000ms"}
+  ],
+  "alerts": [
+    {"name": "清針", "pattern": "Starting Process: Clean Needles"}
+  ],
+  "normal_failed": [
+    "Message Open Time"
+  ],
+  "thresholds": {
+    "slow_die_ratio": 1.2,
+    "outlier_factor": 5,
+    "outlier_min_s": 10
+  }
+}
